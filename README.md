@@ -147,7 +147,7 @@ secret_patterns = []         # extra patterns never recorded (gitignore syntax)
 
 Measured with `bench/bench.py` on an 8-core Linux desktop with an SSD (btrfs): 20,000 text files plus 50,000 ignored files in `node_modules/`. The ranges are over several runs. Starting any process costs 0.5 to 1 ms, which is included in every number. CI runs the same benchmark on each pull request.
 
-| Operation | vibesnap | vibesnap 2.0.0 | git | Roadmap budget |
+| Operation | vibesnap 2.1.0 | vibesnap 2.0.0 | git | Roadmap budget |
 | --- | --- | --- | --- | --- |
 | First snapshot, git repo (seeded from `.git/index`) | 43–53 ms | 141–145 ms | 1.3 s (`add -A`) | 0.1 s |
 | First snapshot, no git | 0.35–0.38 s | 1.3 s | — | 3 s |
@@ -175,7 +175,9 @@ From the roadmap, still open:
 
 ## Upgrading
 
-The index of a store made by an earlier vibesnap 2 is converted the first time a newer `vs` opens it. An older `vs` cannot read it after that.
+### From 2.0.0
+
+2.1.0 converts the index of a store the first time it opens it. 2.0.0 cannot read that store afterwards.
 
 ### From vibesnap 1
 

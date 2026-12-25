@@ -1,6 +1,6 @@
 [package]
 name = "vibesnap"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 description = "An edit ledger for AI agents: records every file change, who made it and why, and lets agents query and undo it"
 readme = "README.md"
