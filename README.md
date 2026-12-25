@@ -21,7 +21,7 @@ Nothing has to remember to snapshot. Hooks record changes; the history is querie
 ## Install
 
 ```bash
-cargo install vibesnap          # installs `vs` and `vibesnap` (same binary)
+cargo install vibesnap          # installs `vs`, and `vibesnap` as another name for it
 ```
 
 Then hook it into Claude Code, either as a plugin:
