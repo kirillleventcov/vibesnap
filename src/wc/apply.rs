@@ -2,14 +2,13 @@
 //! written (by temp file and rename, keeping mtimes of the rest), and files the
 //! state does not have are deleted when the state describes the whole tree.
 
-use super::filter::Oracle;
-use crate::error::Result;
+use super::rules::Oracle;
 use crate::fsutil::{remove_empty_parents, symlink_atomic, write_atomic};
-use crate::paths::{in_scope, is_safe_path};
+use crate::paths::is_safe_path;
 use crate::store::Store;
-use crate::store::odb::{self, Entry, MODE_EXEC, MODE_LINK};
+use crate::store::odb::{Entry, MODE_EXEC, MODE_LINK, TreeChange};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -73,88 +72,55 @@ fn parent_is_symlink(root: &Path, path: &str) -> bool {
     false
 }
 
-/// Brings the files under `scope` from `current` to `target`. `current` must be
-/// the recorded state of the working tree right now (the caller records it
-/// first); `protected` are files that could not be read then. Deletes only when
-/// `delete` is set.
+/// Makes `changes` in the working tree, whose recorded state right now is their
+/// `before` (the caller records it first). `protected` are files that could not
+/// be read then.
 pub fn apply(
     store: &Store,
     oracle: &mut Oracle,
     protected: &HashSet<String>,
-    current: &BTreeMap<String, Entry>,
-    target: &BTreeMap<String, Entry>,
-    scope: &[String],
-    delete: bool,
-) -> Result<Applied> {
+    changes: &[TreeChange],
+) -> Applied {
     let mut out = Applied::default();
     let root = &store.root;
-
-    let deletions: Vec<&String> = if delete {
-        current
-            .keys()
-            .filter(|p| in_scope(p, scope) && !target.contains_key(*p))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let writes: Vec<(&String, &Entry)> = target
-        .iter()
-        .filter(|(p, e)| in_scope(p, scope) && current.get(*p) != Some(*e))
-        .collect();
-    out.unchanged = target
-        .iter()
-        .filter(|(p, e)| in_scope(p, scope) && current.get(*p) == Some(*e))
-        .count();
-    let mut verdicts: HashMap<&str, Option<String>> = HashMap::new();
-    for path in deletions
-        .iter()
-        .copied()
-        .chain(writes.iter().map(|(p, _)| *p))
-    {
-        verdicts.insert(path, blocked(root, oracle, protected, path));
-    }
-
-    for path in deletions {
-        if let Some(Some(reason)) = verdicts.get(path.as_str()) {
-            out.skipped.push(Skipped {
-                path: path.clone(),
-                reason: reason.clone(),
-            });
-            continue;
+    let mut allowed = Vec::new();
+    for change in changes {
+        match blocked(root, oracle, protected, &change.path) {
+            Some(reason) => out.skip(&change.path, reason),
+            None => allowed.push(change),
         }
-        let abs = root.join(path);
+    }
+    // Deletions first: a file may be in the way of a directory.
+    for change in allowed.iter().filter(|c| c.after.is_none()) {
+        let abs = root.join(&change.path);
         match fs::remove_file(&abs) {
             Ok(()) => {
                 remove_empty_parents(root, &abs);
-                out.deleted.push(path.clone());
+                out.deleted.push(change.path.clone());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => out.skipped.push(Skipped {
-                path: path.clone(),
-                reason: format!("could not delete: {e}"),
-            }),
+            Err(e) => out.skip(&change.path, format!("could not delete: {e}")),
         }
     }
-
-    for (path, entry) in writes {
-        if let Some(Some(reason)) = verdicts.get(path.as_str()) {
-            out.skipped.push(Skipped {
-                path: path.clone(),
-                reason: reason.clone(),
-            });
-            continue;
-        }
-        let abs = root.join(path);
+    for change in allowed {
+        let Some(entry) = change.after else { continue };
+        let abs = root.join(&change.path);
         let existing = fs::symlink_metadata(&abs).ok();
-        match write_entry(store, &abs, *entry, existing.as_ref()) {
-            Ok(()) => out.written.push(path.clone()),
-            Err(reason) => out.skipped.push(Skipped {
-                path: path.clone(),
-                reason,
-            }),
+        match write_entry(store, &abs, entry, existing.as_ref()) {
+            Ok(()) => out.written.push(change.path.clone()),
+            Err(reason) => out.skip(&change.path, reason),
         }
     }
-    Ok(out)
+    out
+}
+
+impl Applied {
+    fn skip(&mut self, path: &str, reason: String) {
+        self.skipped.push(Skipped {
+            path: path.to_string(),
+            reason,
+        });
+    }
 }
 
 pub fn write_entry(
@@ -166,7 +132,9 @@ pub fn write_entry(
     if existing.is_some_and(|m| m.is_dir()) {
         return Err("a directory is in the way".into());
     }
-    let content = odb::read_blob(store.repo().map_err(|e| e.to_string())?, entry.oid)
+    let content = store
+        .odb()
+        .and_then(|odb| odb.read_blob(entry.oid))
         .map_err(|e| e.to_string())?;
     let parent = abs.parent().ok_or("no parent directory")?;
     ensure_parent_inside(&store.root, parent)?;

@@ -23,7 +23,9 @@ path = "src/bin/vs.rs"
 
 [dependencies]
 gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision", "max-performance-safe"] }
-ignore = "0.4.33"
+zlib-rs = "0.6"
+crc32fast = "1.5"
+rustix = { version = "1.1", features = ["fs", "thread", "time"] }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
 clap = { version = "4.4.8", features = ["derive"] }
 chrono = "0.4.26"

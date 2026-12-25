@@ -6,10 +6,11 @@ use crate::commit;
 use crate::error::{AppError, Result, msg};
 use crate::paths::resolve_user_path;
 use crate::store::index;
-use crate::store::ledger;
-use crate::store::odb::{self, LABELS_PREFIX, LEDGER_REF};
-use crate::store::{Store, lock};
+use crate::store::ledger::{self, Link};
+use crate::store::odb::{LABELS_PREFIX, LEDGER_REF};
+use crate::store::{Store, lock, maintain};
 use colored::Colorize;
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::IsTerminal;
@@ -149,14 +150,19 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 pub fn gc(out: &Out, keep: Option<String>) -> Result<()> {
-    let (mut store, lock) = begin_write()?;
-    ledger::catch_up(&mut store, &lock)?;
+    let store = Store::find()?;
     let keep_ns = match &keep {
         Some(k) => parse_duration(k)
             .ok_or_else(|| AppError::Usage(format!("Bad duration {k}: use e.g. 7d, 12h")))?,
         None => store.config.retention_days as i64 * 86400 * 1_000_000_000,
     };
     let size_before = dir_size(&store.vibe);
+    // Wait for this one first: hooks cannot record while we hold the other.
+    // For the same reason, do the slow part before taking that.
+    let _maintenance = maintain::wait_for_lock(&store)?;
+    maintain::pack(&store, true)?;
+    let (mut store, lock) = begin_write()?;
+    ledger::catch_up(&mut store, &lock)?;
     let cutoff = crate::fsutil::now_ns() - keep_ns;
     let last = index::last_seq(&store.db)?;
     let oldest: i64 = store
@@ -165,63 +171,45 @@ pub fn gc(out: &Out, keep: Option<String>) -> Result<()> {
     let first_kept: i64 = store
         .db
         .query_row(
-            "SELECT MIN(seq) FROM events WHERE ts_ns >= ?1",
+            "SELECT seq FROM events WHERE ts_ns >= ?1 ORDER BY seq LIMIT 1",
             [cutoff],
-            |r| r.get::<_, Option<i64>>(0),
-        )?
+            |r| r.get(0),
+        )
+        .optional()?
         .unwrap_or(last)
         .min(last);
 
     let mut pruned = 0;
     if last > 0 && first_kept > oldest {
-        // Re-create the kept events as a new chain. It starts from a boundary
-        // commit holding the state just before first_kept, so the first kept
-        // event still diffs against what it changed (and can be undone).
-        let repo = store.repo()?;
+        let odb = store.odb()?;
         let kept = index::events_between(&store.db, first_kept - 1, last)?;
-        let mut parent: Option<gix::ObjectId> =
-            match kept.first().and_then(|e| e.before_tree.clone()) {
-                Some(before) => Some(odb::write_commit(
-                    repo,
-                    odb::parse_oid(&before)?,
-                    &[],
-                    &format!(
-                        "history before e:{first_kept} was pruned\n\n{}: true\n",
-                        ledger::BOUNDARY_TRAILER
-                    ),
-                    kept[0].ts_ns / 1_000_000_000,
-                )?),
-                None => None,
-            };
-        let mut rewritten = Vec::new();
-        for e in &kept {
-            let info = odb::read_commit(repo, odb::parse_oid(&e.commit_oid)?)?;
-            let parents: Vec<_> = parent.into_iter().collect();
-            let new = odb::write_commit(
-                repo,
-                info.tree,
-                &parents,
-                &info.message,
-                e.ts_ns / 1_000_000_000,
-            )?;
-            rewritten.push((e.seq, new));
-            parent = Some(new);
+        let links: Vec<Link> = kept
+            .iter()
+            .map(|e| {
+                let info = odb.read_commit(e.commit_oid)?;
+                Ok(Link {
+                    tree: info.tree,
+                    message: info.message,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let before = kept.first().and_then(|e| e.before_tree);
+        let commits = ledger::rebase(odb, before, &links)?;
+        let old_tip = odb.read_ref(LEDGER_REF)?;
+        if let Some(new_tip) = commits.last() {
+            odb.update_ref(LEDGER_REF, *new_tip, old_tip)?;
         }
-        let old_tip = odb::read_ref(repo, LEDGER_REF)?;
-        if let Some(new_tip) = parent {
-            odb::update_ref(repo, LEDGER_REF, new_tip, old_tip)?;
-        }
-        let tx = store.db.transaction()?;
+        let tx = index::write_tx(&mut store.db)?;
         pruned = tx.execute("DELETE FROM events WHERE seq < ?1", [first_kept])?;
         tx.execute("DELETE FROM event_paths WHERE seq < ?1", [first_kept])?;
         tx.execute(
             "DELETE FROM spans WHERE COALESCE(end_seq, start_seq) < ?1",
             [first_kept],
         )?;
-        for (seq, oid) in rewritten {
+        for (event, oid) in kept.iter().zip(&commits) {
             tx.execute(
                 "UPDATE events SET commit_oid = ?1 WHERE seq = ?2",
-                rusqlite::params![oid.to_string(), seq],
+                rusqlite::params![oid.as_slice(), event.seq],
             )?;
         }
         tx.commit()?;
@@ -230,28 +218,12 @@ pub fn gc(out: &Out, keep: Option<String>) -> Result<()> {
         "DELETE FROM intents WHERE opened_ns < ?1",
         [crate::fsutil::now_ns() - 86400 * 1_000_000_000],
     )?;
-    // VACUUM rewrites the database through the WAL, so truncate after it.
-    let _ = store.db.execute_batch("VACUUM;");
-    ledger::checkpoint(&store.db);
-
-    // Pack everything the ledger and labels reach, including objects so far
-    // borrowed from .git (no --local), so the store no longer depends on git
-    // keeping them. Then drop unreachable objects older than an hour; newer
-    // ones may belong to a writer that ran just before the lock was taken.
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("--git-dir")
-            .arg(&store.vibe)
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    let repacked = git(&["repack", "-a", "-d", "-q"]) && git(&["prune", "--expire=1.hour.ago"]);
+    let problem = maintain::repack_all(&store)?;
     let size_after = dir_size(&store.vibe);
     drop(lock);
     if out.json {
         out.emit(json!({
-            "pruned_events": pruned, "first_kept": first_kept, "repacked": repacked,
+            "pruned_events": pruned, "first_kept": first_kept, "repacked": problem.is_none(),
             "size_before": size_before, "size_after": size_after,
         }));
     } else {
@@ -259,10 +231,9 @@ pub fn gc(out: &Out, keep: Option<String>) -> Result<()> {
             "Pruned {pruned} events (history now starts at e:{first_kept}). Store: {} -> {}{}",
             crate::text::human_size(size_before as usize),
             crate::text::human_size(size_after as usize),
-            if repacked {
-                ""
-            } else {
-                " (git not available: objects left loose)"
+            match problem {
+                Some(problem) => format!(" (unreachable objects were kept: {problem})"),
+                None => String::new(),
             }
         );
     }
@@ -271,12 +242,16 @@ pub fn gc(out: &Out, keep: Option<String>) -> Result<()> {
 
 pub fn reindex(out: &Out) -> Result<()> {
     let mut store = Store::find()?;
-    let _lock = lock::lock(&store.vibe)?;
+    let lock = lock::lock(&store.vibe)?;
+    let repaired = ledger::recover(&mut store, &lock)?;
     ledger::reindex(&mut store)?;
     let n = index::last_seq(&store.db)?;
     if out.json {
-        out.emit(json!({"reindexed": true, "last_event": n}));
+        out.emit(json!({"reindexed": true, "last_event": n, "repaired": repaired}));
     } else {
+        if let Some(what) = repaired {
+            println!("Repaired the ledger: {what}.");
+        }
         println!("Rebuilt the index from the ledger (last event e:{n}).");
     }
     Ok(())
@@ -284,12 +259,11 @@ pub fn reindex(out: &Out) -> Result<()> {
 
 pub fn doctor(out: &Out) -> Result<()> {
     let store = Store::find()?;
-    let repo = store.repo()?;
+    let odb = store.odb()?;
     let mut checks: Vec<(String, bool, String)> = Vec::new();
 
-    let tip = ledger::tip(&store)?;
-    let indexed = index::last_event(&store.db)?;
-    let in_sync = tip.map(|(c, _)| c.to_string()) == indexed.as_ref().map(|e| e.commit_oid.clone());
+    let tip = odb.read_ref(LEDGER_REF)?;
+    let in_sync = tip == index::head(&store.db)?.map(|h| h.commit);
     checks.push((
         "index matches ledger".into(),
         in_sync,
@@ -315,22 +289,29 @@ pub fn doctor(out: &Out) -> Result<()> {
         ));
     }
 
+    let damage = odb.inspect();
+    let state = match (damage.broken.len(), damage.unreadable.first()) {
+        (0, None) => "ok".into(),
+        (_, Some((path, e))) => format!("cannot read {}: {e}", path.display()),
+        (n, None) => format!("{n} files are damaged (by a power cut?); run vs reindex"),
+    };
+    checks.push(("objects intact".into(), state == "ok", state));
+
+    let state = match ledger::lost_before(&store)? {
+        None => "ok".into(),
+        Some(seq) => format!("events before e:{seq} are missing; run vs reindex"),
+    };
+    checks.push(("history whole".into(), state == "ok", state));
+
     let mut missing = Vec::new();
-    let mut trees = vec![("ledger".to_string(), tip.map(|(_, t)| t))];
-    for (name, commit) in odb::list_refs(repo, LABELS_PREFIX)? {
-        trees.push((
-            format!("label {name}"),
-            odb::read_commit(repo, commit).ok().map(|c| c.tree),
-        ));
+    let mut commits: Vec<_> = tip.map(|c| ("ledger".to_string(), c)).into_iter().collect();
+    for (name, commit) in odb.list_refs(LABELS_PREFIX)? {
+        commits.push((format!("label {name}"), commit));
     }
-    for (what, tree) in trees {
-        let Some(tree) = tree else { continue };
-        match odb::flatten(repo, tree) {
+    for (what, commit) in commits {
+        match odb.read_commit(commit).and_then(|c| odb.flatten(c.tree)) {
             Ok(files) => {
-                let lost = files
-                    .values()
-                    .filter(|e| !odb::has_object(repo, e.oid))
-                    .count();
+                let lost = files.values().filter(|e| !odb.has_object(e.oid)).count();
                 if lost > 0 {
                     missing.push(format!("{what}: {lost} files"));
                 }
@@ -344,7 +325,10 @@ pub fn doctor(out: &Out) -> Result<()> {
         if missing.is_empty() {
             "ok".into()
         } else {
-            format!("missing: {} (pruned from .git?)", missing.join("; "))
+            format!(
+                "missing: {} (pruned from .git?); vs reindex, then vs snap, stores the files as they are now",
+                missing.join("; ")
+            )
         },
     ));
 

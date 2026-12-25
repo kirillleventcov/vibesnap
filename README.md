@@ -96,10 +96,10 @@ Most of the time you do nothing. When you want to look back:
 | `vs overlaps [--since ref]` | Lines one agent wrote that another then changed |
 | `vs commit [span] [-m msg] [--include-mixed] [--exclude path]` | Commit only the files agents changed, through `git commit` so your git hooks run |
 | `vs gc [--keep 7d]` | Drop unlabelled history past the retention window and repack |
-| `vs reindex`, `vs doctor` | Rebuild the index from the ledger; check the store |
+| `vs reindex`, `vs doctor` | Repair the ledger and rebuild the index from it; check the store |
 | `vs init [path]`, `vs reset --confirm` | Create or delete a store |
 | `vs install claude [--project] [--uninstall]` | Install the hooks and skill |
-| `vs hook claude` | Internal: handles one hook payload on stdin |
+| `vs hook claude`, `vs maintain` | Internal: handle one hook payload on stdin; pack the store |
 
 For scripts and agents: nothing prompts; every command takes `--json` (one object with `"v": 1`; `log` prints one per line); paths resolve against the current directory; exit codes are 0 (ok, including "nothing changed"), 1 (error), 2 (usage) and 3 (refused because of a conflict). Diffs and file contents stop at `--max-lines` (default 400) and say how to see more.
 
@@ -112,16 +112,18 @@ For scripts and agents: nothing prompts; every command takes `--json` (one objec
   objects/      git objects; objects/info/alternates points at .git/objects
   refs/vibesnap/ledger         one commit per event; its tree is the state after the event
   refs/vibesnap/labels/<name>  labels
-  index.db      SQLite: events, paths per event, turns/sessions/subagents, stat cache
+  index.db      SQLite: events, paths per event, turns/sessions/subagents, scan cache
   hook.log      hook errors; inbox/ holds hook events queued while the store was busy
+  damaged/      damaged object files that a repair took out of use, if there were any
   v1/           the old store, if this one was upgraded from vibesnap 1
 ```
 
 Plain git can read the history: `git --git-dir=.vibe log --stat`.
 
 - **Capture.** Before an agent acts (a new prompt, a shell command), vibesnap records whatever changed since the last event as `external`. The agent's own event then holds only its own change. Edit tools are recorded from the file path in the hook payload, without walking the tree; shell commands use the changed-file list Claude Code provides when it has one, otherwise a scan. Every event carries the session, turn, subagent and tool call that caused it. Prompt text is never stored.
-- **Speed.** A stat cache (mtime, ctime, size, inode, mode, blob ID per file, with git's "racy" rule) means unchanged files are never read; a scan is a parallel stat walk that prunes ignored directories. In a git repository the first scan takes blob IDs from `.git/index`, and blobs git already has are borrowed rather than copied. A one-file event writes only the trees on that file's path.
-- **Safety.** Objects are written by temp file and rename, then the ledger ref moves by compare-and-swap, then the index commits; if a crash interrupts, the next write catches the index up from the ledger. One writer at a time (a lock on `.vibe/lock`); hooks never wait on it for more than 50 ms, they queue instead. `.vibe`, `.git`, nested repositories, `.env*`, `*.pem`, `*.key` and files over 5 MB are never recorded. `restore` and `undo` record everything first (including files an agent is about to edit), decide which paths they may touch before touching any, and never write or delete ignored, secret, oversized or unreadable files, or anything behind a symlinked directory.
+- **Speed.** The scan cache holds, per directory, the directory's own stat and those of the files recorded in it (with git's "racy" rule). While a directory's stat stays the same nothing was added to or removed from it, so a scan does not list directories or match ignore rules again: it only checks the recorded files, on several threads, and never looks at ignored ones. A new session and `restore` list everything regardless, and so does every scan on network file systems. In a git repository the first scan takes blob IDs from `.git/index`, and blobs git already has are borrowed rather than copied. A one-file event writes only the trees on that file's path.
+- **Size.** Many new objects at once go into one git pack instead of a file each. Every couple of dozen edits a hook starts `vs maintain`, a low-priority background process that checkpoints the index and, now and then, has git pack the store with deltas. It never drops history, and hooks do not wait for it (`auto_maintain = false` turns it off). An event that changes more than 200 files is not listed per file in the index; its files are found by comparing its trees.
+- **Safety.** Objects are written by temp file and rename, then the ledger ref moves by compare-and-swap, then the index commits; if a crash interrupts, the next write catches the index up from the ledger. Objects are not fsynced on every edit, so a power cut can take the last seconds of history. The first session after a reboot therefore checks the store. If something is damaged, it saves what can still be read, moves the damaged files to `.vibe/damaged`, goes back to the last whole event and says so in `vs doctor`; your own files are not touched. `vs reindex` does the same at any time. One writer at a time (a lock on `.vibe/lock`); hooks never wait on it for more than 50 ms, they queue instead. A queued edit carries what it left in the file, so it is recorded as it happened even if the file changes again before then. `.vibe`, `.git`, nested repositories, `.env*`, `*.pem`, `*.key`, ignored files and files over 5 MB are never recorded. `restore` and `undo` record everything first (including files an agent is about to edit), decide which paths they may touch before touching any, and never write or delete ignored, secret, oversized or unreadable files, or anything behind a symlinked directory.
 - **Borrowed objects.** Trees are always stored in `.vibe`. File contents git already has are borrowed through alternates until `vs gc`, which packs everything the ledger and labels reach into the store itself; labels copy what they borrow right away. Until then, if git prunes an object vibesnap borrowed (only after it became unreachable in git, e.g. an amended commit, and git's two-week grace period, or `git gc --prune=now`), `vs doctor` reports it.
 - **Seeding.** The first scan trusts `.git/index` only when git stores files byte for byte: not with `core.autocrlf`, `.gitattributes` (filters such as git-lfs, `eol`, encodings) or config includes. Otherwise it hashes every file, which is only slower.
 - **Retention.** `vs gc` keeps 7 days of history by default and everything that a label points at. The pruned ledger starts from a boundary commit holding the state before the first kept event, so that event can still be diffed and undone.
@@ -137,6 +139,7 @@ retention_days = 7
 max_file_size = 5242880      # bytes; larger files are not recorded
 auto_init = true             # let the SessionStart hook create a store at a git top level
 auto_init_max_files = 100000 # ...but not in bigger repositories
+auto_maintain = true         # pack the store in the background now and then
 secret_patterns = []         # extra patterns never recorded (gitignore syntax)
 ```
 
@@ -166,7 +169,11 @@ From the roadmap, still open:
 - `vs blame --format agent-trace`.
 - In SHA-256 git repositories nothing is borrowed from `.git` (gitoxide's SHA-256 support is incomplete), so the store holds its own copies.
 
-## Upgrading from vibesnap 1
+## Upgrading
+
+The index of a store made by an earlier vibesnap 2 is converted the first time a newer `vs` opens it. An older `vs` cannot read it after that.
+
+### From vibesnap 1
 
 The first `vs` command in a v1 project moves the old store to `.vibe/v1` and imports every checkpoint as a label `v1-<ID>` (`vs label` lists them). v1 could not tell whether a checkpoint covered the whole tree, so restoring an imported label writes its files but deletes nothing. Tracks, `branch`, `switch` and the interactive pickers are gone; labels and refs replace them.
 

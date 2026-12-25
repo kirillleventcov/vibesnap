@@ -1,18 +1,19 @@
 //! Commands that write: init, snap, undo, restore, label, reset. Plus status.
 
 use super::out::{Out, clock_of};
-use crate::error::{AppError, Result, git_err, msg};
-use crate::paths::{in_scope, resolve_user_path};
+use crate::error::{AppError, Result, msg};
+use crate::fsutil::tmp_path;
+use crate::paths::resolve_user_path;
 use crate::refs::{self, Target};
 use crate::store::index::{self, Event};
 use crate::store::ledger::{self, EventMeta};
 use crate::store::lock::{self, WriteLock};
-use crate::store::odb::{self, Entry, LABELS_PREFIX, MODE_LINK};
-use crate::store::{STORE_DIR, Store};
+use crate::store::odb::{self, Entry, LABELS_PREFIX, MODE_LINK, Odb};
+use crate::store::{STORE_DIR, Store, maintain};
 use crate::text::is_binary;
 use crate::wc::apply::{Applied, apply, blocked, write_entry};
 use crate::wc::scan::{
-    self, load_cache, new_oracle, open_intent_paths, read_paths, reconcile, reconcile_before_write,
+    self, ScanMode, new_oracle, open_intent_paths, read_paths, reconcile, reconcile_before_write,
 };
 use colored::Colorize;
 use serde_json::json;
@@ -40,19 +41,15 @@ pub fn resolve_scope(store: &Store, paths: &[PathBuf]) -> Result<Vec<String>> {
     })
 }
 
-/// The recorded state of the working tree (it mirrors the ledger tip).
-pub fn recorded_map(store: &Store) -> Result<BTreeMap<String, Entry>> {
-    Ok(load_cache(store)?
-        .into_iter()
-        .map(|(p, c)| (p, c.entry))
-        .collect())
-}
-
 pub fn init(out: &Out, path: &Path) -> Result<()> {
     let existed = path.join(STORE_DIR).exists();
     let store = Store::init(path)?;
+    maintain::start_if_due(&store);
     let last = index::last_event(&store.db)?;
-    let files = load_cache(&store)?.len();
+    let files = match &last {
+        Some(event) => store.odb()?.count_files(event.after_tree, &[])?,
+        None => 0,
+    };
     let borrowing = store.vibe.join("objects/info/alternates").exists();
     if out.json {
         out.emit(json!({
@@ -87,6 +84,7 @@ pub fn snap(out: &Out, message: Option<String>, label: Option<String>) -> Result
         let state = refs::state_at(&store, at, format!("e:{at}"))?;
         create_label(&store, name, &state, true)?;
     }
+    maintain::start_if_due(&store);
     if out.json {
         out.emit(json!({"created": seq.is_some(), "event": at, "label": label}));
     } else {
@@ -112,7 +110,7 @@ fn status_letter(before: Option<Entry>, after: Option<Entry>) -> &'static str {
 pub fn status(out: &Out) -> Result<()> {
     let store = Store::find()?;
     let skip = open_intent_paths(&store)?;
-    let result = scan::scan(&store, &skip, false)?;
+    let result = scan::scan(&store, &skip, ScanMode::default())?;
     let last = index::last_event(&store.db)?;
     let turn = index::spans(&store.db, "turn")?.into_iter().next();
     let errors = recent_hook_errors(&store);
@@ -200,35 +198,34 @@ pub fn restore(out: &Out, spec: &str, dry_run: bool, paths: &[PathBuf]) -> Resul
         Target::State(s) => s,
     };
     let protected = reconcile_before_write(&mut store, &lock)?;
-    let before_seq = index::last_seq(&store.db)?;
-    let current = recorded_map(&store)?;
-    let target_map = odb::flatten_scoped(store.repo()?, target.tree, &scope)?;
+    let current = ledger::tip(&mut store, &lock)?;
+    let before_seq = current.seq;
+    let odb = store.odb()?;
     for prefix in &scope {
-        let known = current
-            .keys()
-            .chain(target_map.keys())
-            .any(|p| in_scope(p, std::slice::from_ref(prefix)));
-        if !known {
+        if !odb.exists_at(current.tree, prefix)? && !odb.exists_at(target.tree, prefix)? {
             return Err(AppError::Usage(format!(
                 "{prefix} is neither in {spec} nor in the working tree"
             )));
         }
     }
     let delete = !target.partial;
-    let applied = if dry_run {
-        plan(&current, &target_map, &scope, delete)
+    let mut changes = odb.diff_trees(current.tree, target.tree, &scope)?;
+    changes.retain(|c| delete || c.after.is_some());
+    let mut applied = if dry_run {
+        let paths = |deleted: bool| {
+            let of_kind = changes.iter().filter(|c| c.after.is_none() == deleted);
+            of_kind.map(|c| c.path.clone()).collect()
+        };
+        Applied {
+            written: paths(false),
+            deleted: paths(true),
+            ..Default::default()
+        }
     } else {
-        let mut oracle = new_oracle(&store);
-        apply(
-            &store,
-            &mut oracle,
-            &protected,
-            &current,
-            &target_map,
-            &scope,
-            delete,
-        )?
+        apply(&store, &mut new_oracle(&store), &protected, &changes)
     };
+    let to_write = changes.iter().filter(|c| c.after.is_some()).count();
+    applied.unchanged = odb.count_files(target.tree, &scope)? - to_write;
     let mut seq = None;
     if !dry_run {
         let touched: Vec<String> = applied
@@ -237,12 +234,13 @@ pub fn restore(out: &Out, spec: &str, dry_run: bool, paths: &[PathBuf]) -> Resul
             .chain(&applied.deleted)
             .cloned()
             .collect();
-        let mut oracle = new_oracle(&store);
-        let (changes, rows) = read_paths(&store, &touched, &mut oracle)?;
+        let (changes, rows) = read_paths(&mut store, &lock, &touched)?;
         let mut meta = EventMeta::cause("restore", "user");
         meta.note = Some(format!("restore {spec}"));
         seq = ledger::record(&mut store, &lock, &meta, &changes, &rows)?;
     }
+    drop(lock);
+    maintain::start_if_due(&store);
     if out.json {
         out.emit(json!({
             "target": spec, "dry_run": dry_run, "before": before_seq, "event": seq,
@@ -276,30 +274,6 @@ pub fn restore(out: &Out, spec: &str, dry_run: bool, paths: &[PathBuf]) -> Resul
         );
     }
     Ok(())
-}
-
-fn plan(
-    current: &BTreeMap<String, Entry>,
-    target: &BTreeMap<String, Entry>,
-    scope: &[String],
-    delete: bool,
-) -> Applied {
-    let mut applied = Applied::default();
-    for (path, entry) in target.iter().filter(|(p, _)| in_scope(p, scope)) {
-        if current.get(path) == Some(entry) {
-            applied.unchanged += 1;
-        } else {
-            applied.written.push(path.clone());
-        }
-    }
-    if delete {
-        applied.deleted = current
-            .keys()
-            .filter(|p| in_scope(p, scope) && !target.contains_key(*p))
-            .cloned()
-            .collect();
-    }
-    applied
 }
 
 struct Conflict {
@@ -352,35 +326,34 @@ pub fn undo(
     }
     let protected = reconcile_before_write(&mut store, &lock)?;
     let selected_seqs: HashSet<i64> = events.iter().map(|e| e.seq).collect();
-    let last = index::last_seq(&store.db)?;
-    let repo = store.repo()?;
-    let mut working: BTreeMap<String, Option<Entry>> = BTreeMap::new();
-    let current = recorded_map(&store)?;
+    let tip = ledger::tip(&mut store, &lock)?;
+    let odb = store.odb()?;
+    // Each file as recorded now, and as the undo leaves it.
+    let mut working: BTreeMap<String, (Option<Entry>, Option<Entry>)> = BTreeMap::new();
     let mut conflicts = Vec::new();
 
     for event in events.iter().rev() {
-        for row in index::event_paths(&store.db, event.seq)? {
-            if !in_scope(&row.path, &scope) {
-                continue;
-            }
-            let before = entry_of(row.before_oid.as_deref(), row.before_mode)?;
-            let after = entry_of(row.after_oid.as_deref(), row.after_mode)?;
-            let cur = *working
-                .entry(row.path.clone())
-                .or_insert_with(|| current.get(&row.path).copied());
-            let result = if cur == after {
-                Ok(before)
+        for row in ledger::paths_of(&store, event, &scope)? {
+            let (now, cur) = match working.get(&row.path) {
+                Some(state) => *state,
+                None => {
+                    let now = odb.entry_at(tip.tree, &row.path)?;
+                    (now, now)
+                }
+            };
+            let result = if cur == row.after {
+                Ok(row.before)
             } else {
-                merge_inverse(repo, cur, after, before)
+                merge_inverse(odb, cur, row.after, row.before)
             };
             match result {
                 Ok(new) => {
-                    working.insert(row.path.clone(), new);
+                    working.insert(row.path.clone(), (now, new));
                 }
                 Err(reason) => {
-                    let later = index::path_history(&store.db, &row.path, event.seq, last)?
+                    let later = ledger::path_history(&store, &row.path, event.seq, tip.seq)?
                         .into_iter()
-                        .filter(|r| r.path == row.path && !selected_seqs.contains(&r.seq))
+                        .filter(|r| !selected_seqs.contains(&r.seq))
                         .map(|r| r.seq)
                         .collect();
                     conflicts.push(Conflict {
@@ -416,7 +389,8 @@ pub fn undo(
 
     let changed: Vec<(String, Option<Entry>)> = working
         .into_iter()
-        .filter(|(p, e)| current.get(p).copied() != *e)
+        .filter(|(_, (now, new))| now != new)
+        .map(|(path, (_, new))| (path, new))
         .collect();
     // Decide for every path before writing any: an undo is all or nothing.
     let mut oracle = new_oracle(&store);
@@ -450,12 +424,13 @@ pub fn undo(
             }
         }
         let touched: Vec<String> = changed.iter().map(|(p, _)| p.clone()).collect();
-        let mut oracle = new_oracle(&store);
-        let (file_changes, rows) = read_paths(&store, &touched, &mut oracle)?;
+        let (file_changes, rows) = read_paths(&mut store, &lock, &touched)?;
         let mut meta = EventMeta::cause("undo", "user");
         meta.note = Some(format!("undo {spec}"));
         seq = ledger::record(&mut store, &lock, &meta, &file_changes, &rows)?;
     }
+    drop(lock);
+    maintain::start_if_due(&store);
 
     let undone: Vec<i64> = events.iter().map(|e| e.seq).collect();
     if out.json {
@@ -490,20 +465,10 @@ pub fn undo(
     Ok(())
 }
 
-fn entry_of(oid: Option<&str>, mode: Option<u32>) -> Result<Option<Entry>> {
-    match oid {
-        Some(oid) => Ok(Some(Entry {
-            oid: odb::parse_oid(oid)?,
-            mode: mode.unwrap_or(odb::MODE_FILE),
-        })),
-        None => Ok(None),
-    }
-}
-
 /// Applies the inverse of `after -> before` to `current` by a three-way merge
 /// with `after` as the base. Only text files can be merged.
 fn merge_inverse(
-    repo: &gix::Repository,
+    odb: &Odb,
     current: Option<Entry>,
     after: Option<Entry>,
     before: Option<Entry>,
@@ -518,7 +483,7 @@ fn merge_inverse(
     if [cur, after, before].iter().any(|e| e.mode == MODE_LINK) {
         return Err("symlink changed since".into());
     }
-    let read = |e: Entry| odb::read_blob(repo, e.oid).map_err(|e| e.to_string());
+    let read = |e: Entry| odb.read_blob(e.oid).map_err(|e| e.to_string());
     let (c, a, b) = (read(cur)?, read(after)?, read(before)?);
     if is_binary(&c) || is_binary(&a) || is_binary(&b) {
         return Err("binary file changed since".into());
@@ -526,7 +491,7 @@ fn merge_inverse(
     // Merge bytes, not decoded text, so files in other encodings survive.
     match diffy::merge_bytes(&a, &c, &b) {
         Ok(merged) => {
-            let oid = odb::write_blob(repo, &merged).map_err(|e| e.to_string())?;
+            let oid = odb.write_blob(&merged).map_err(|e| e.to_string())?;
             Ok(Some(Entry {
                 oid,
                 mode: cur.mode,
@@ -548,12 +513,12 @@ pub fn label(
     };
     if delete {
         let (store, _lock) = begin_write()?;
-        let repo = store.repo()?;
+        let odb = store.odb()?;
         let full = format!("{LABELS_PREFIX}{name}");
-        if odb::read_ref(repo, &full)?.is_none() {
+        if odb.read_ref(&full)?.is_none() {
             return Err(AppError::Usage(format!("No label {name}")));
         }
-        odb::delete_ref(repo, &full)?;
+        odb.delete_ref(&full)?;
         if out.json {
             out.emit(json!({"deleted": name}));
         } else {
@@ -592,9 +557,9 @@ pub fn create_label(store: &Store, name: &str, state: &refs::State, force: bool)
             "Invalid label name {name}: use letters, digits, '-', '_' and '.', not a ref keyword"
         )));
     }
-    let repo = store.repo()?;
+    let odb = store.odb()?;
     let full = format!("{LABELS_PREFIX}{name}");
-    if !force && odb::read_ref(repo, &full)?.is_some() {
+    if !force && odb.read_ref(&full)?.is_some() {
         return Err(AppError::Usage(format!(
             "Label {name} exists; pass --force to move it"
         )));
@@ -606,55 +571,18 @@ pub fn create_label(store: &Store, name: &str, state: &refs::State, force: bool)
     if state.partial {
         message.push_str("Vibesnap-Partial: true\n");
     }
-    let commit = odb::write_commit(
-        repo,
-        state.tree,
-        &[],
-        &message,
-        chrono::Utc::now().timestamp(),
-    )?;
-    copy_borrowed(store, state.tree)?;
-    odb::force_ref(repo, &full, commit)
-}
-
-/// Copies every object of `tree` that is only available through `.git` into the
-/// store, so a label survives git pruning those objects.
-fn copy_borrowed(store: &Store, tree: gix::ObjectId) -> Result<()> {
-    if !store.vibe.join("objects/info/alternates").exists() {
-        return Ok(());
-    }
-    let repo = store.repo()?;
-    let own = gix::odb::loose::Store::at(store.vibe.join("objects"), gix::hash::Kind::Sha1);
-    let mut stack = vec![tree];
-    let mut seen = HashSet::new();
-    while let Some(oid) = stack.pop() {
-        if !seen.insert(oid) || oid == odb::empty_tree() {
-            continue;
-        }
-        let object = repo.find_object(oid).map_err(git_err)?;
-        if object.kind == gix::objs::Kind::Tree {
-            let tree = object.clone().into_tree();
-            for entry in tree.iter() {
-                let entry = entry.map_err(git_err)?;
-                if !entry.mode().is_commit() {
-                    stack.push(entry.object_id());
-                }
-            }
-        }
-        if !own.contains(&oid) {
-            use gix::objs::Write;
-            own.write_buf(object.kind, &object.data).map_err(git_err)?;
-        }
-    }
-    Ok(())
+    let commit = odb.write_commit(state.tree, &[], &message, chrono::Utc::now().timestamp())?;
+    // A label has to survive git pruning what the store only borrows from it.
+    odb.copy_borrowed(state.tree)?;
+    odb.force_ref(&full, commit)
 }
 
 fn list_labels(out: &Out) -> Result<()> {
     let store = Store::find()?;
-    let repo = store.repo()?;
+    let odb = store.odb()?;
     let mut labels = Vec::new();
-    for (name, commit) in odb::list_refs(repo, LABELS_PREFIX)? {
-        let info = odb::read_commit(repo, commit)?;
+    for (name, commit) in odb.list_refs(LABELS_PREFIX)? {
+        let info = odb.read_commit(commit)?;
         let t = odb::parse_trailers(&info.message);
         labels.push(json!({
             "name": name,
@@ -694,8 +622,14 @@ pub fn reset(out: &Out, confirm: bool) -> Result<()> {
         ));
     }
     let store = Store::find()?;
+    let _maintenance = maintain::wait_for_lock(&store)?;
     let _lock = lock::lock(&store.vibe)?;
-    fs::remove_dir_all(&store.vibe)?;
+    // Hooks may still be writing small files in it. So take it away at once
+    // rather than leave half a store behind if one gets in the way.
+    let aside = tmp_path(&store.root, ".vibe-reset-");
+    fs::rename(&store.vibe, &aside)?;
+    fs::remove_dir_all(&aside)
+        .map_err(|e| msg(format!("could not delete all of {}: {e}", aside.display())))?;
     if out.json {
         out.emit(json!({"removed": store.vibe}));
     } else {

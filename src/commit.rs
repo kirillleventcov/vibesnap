@@ -4,8 +4,8 @@
 use crate::error::{AppError, Result, git_err, msg};
 use crate::refs;
 use crate::store::Store;
-use crate::store::index;
-use crate::store::odb::{self, Entry};
+use crate::store::odb;
+use crate::store::{index, ledger};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
@@ -23,6 +23,9 @@ pub struct Plan {
 
 /// The git HEAD tree of the project (empty when HEAD is unborn).
 fn git_head_tree(store: &Store) -> Result<gix::ObjectId> {
+    if let Some(tree) = quick_head_tree(store) {
+        return Ok(tree);
+    }
     let project = gix::open_opts(&store.root, gix::open::Options::isolated()).map_err(git_err)?;
     match project.rev_parse_single("HEAD") {
         Ok(id) => Ok(id
@@ -33,6 +36,19 @@ fn git_head_tree(store: &Store) -> Result<gix::ObjectId> {
             .id),
         Err(_) => Ok(odb::empty_tree()),
     }
+}
+
+/// The usual case, without opening the repository: HEAD leads to a loose ref,
+/// and the store borrows git's objects. The Stop hook wants this on every turn.
+fn quick_head_tree(store: &Store) -> Option<gix::ObjectId> {
+    let git = store.git()?;
+    let head = std::fs::read_to_string(git.git_dir.join("HEAD")).ok()?;
+    let id = match head.trim_end().strip_prefix("ref: ") {
+        Some(name) => std::fs::read_to_string(git.common_dir.join(name)).ok()?,
+        None => head,
+    };
+    let id = odb::parse_oid(id.trim_end()).ok()?;
+    Some(store.odb().ok()?.read_commit(id).ok()?.tree)
 }
 
 pub fn plan(store: &Store, span: &str) -> Result<Plan> {
@@ -47,7 +63,7 @@ pub fn plan(store: &Store, span: &str) -> Result<Plan> {
     let mut other_paths: BTreeSet<String> = BTreeSet::new();
     let mut agents = Vec::new();
     for e in &events {
-        let rows = index::event_paths(&store.db, e.seq)?;
+        let rows = ledger::paths_of(store, e, &[])?;
         if e.actor == "agent" {
             if !agents.contains(&e.who()) {
                 agents.push(e.who());
@@ -61,20 +77,19 @@ pub fn plan(store: &Store, span: &str) -> Result<Plan> {
             other_paths.extend(rows.into_iter().map(|r| r.path));
         }
     }
-    let head = git_head_tree(store)?;
-    let current: BTreeMap<String, Entry> = crate::wc::scan::load_cache(store)?
-        .into_iter()
-        .map(|(p, c)| (p, c.entry))
-        .collect();
-    let repo = store.repo()?;
     let mut plan = Plan {
         agents,
         end_seq: events.last().map(|e| e.seq).unwrap_or(0),
         ..Default::default()
     };
+    if agent_paths.is_empty() {
+        return Ok(plan);
+    }
+    let odb = store.odb()?;
+    let head = git_head_tree(store)?;
+    let recorded = index::head(&store.db)?.map_or_else(odb::empty_tree, |h| h.tree);
     for (path, (a, d)) in agent_paths {
-        let in_head = odb::entry_at(repo, head, &path)?;
-        if in_head == current.get(&path).copied() {
+        if odb.entry_at(head, &path)? == odb.entry_at(recorded, &path)? {
             continue; // committed already, or reverted
         }
         if other_paths.contains(&path) {
@@ -109,12 +124,11 @@ fn git(store: &Store, args: &[&str], paths: &[String]) -> Result<String> {
 /// Stages exactly `paths` and commits only them. Returns the new commit ID.
 pub fn commit(store: &Store, paths: &[String], message: &str) -> Result<String> {
     let head = git_head_tree(store)?;
-    let repo = store.repo()?;
+    let odb = store.odb()?;
     // A path that is gone and was never in HEAD has nothing to commit.
     let mut keep = Vec::new();
     for p in paths {
-        if store.root.join(p).symlink_metadata().is_ok() || odb::entry_at(repo, head, p)?.is_some()
-        {
+        if store.root.join(p).symlink_metadata().is_ok() || odb.entry_at(head, p)?.is_some() {
             keep.push(p.clone());
         }
     }
@@ -136,7 +150,7 @@ pub fn mark_committed(store: &Store, end_seq: i64, commit: &str) -> Result<()> {
 }
 
 /// The Stop hook's one-line offer, or None when there is nothing new to offer.
-pub fn offer(store: &Store, turn_number: Option<i64>) -> Result<Option<String>> {
+pub fn offer(store: &Store, turn: i64) -> Result<Option<String>> {
     if store.config.commit_offer == "off" || store.git().is_none() {
         return Ok(None);
     }
@@ -153,7 +167,7 @@ pub fn offer(store: &Store, turn_number: Option<i64>) -> Result<Option<String>> 
     }
     Ok(Some(format!(
         "vibesnap: turn {} changed {} file{} (+{} -{}) by {}. Commit: vs commit turn, or ask Claude.",
-        turn_number.unwrap_or_default(),
+        turn,
         plan.paths.len(),
         if plan.paths.len() == 1 { "" } else { "s" },
         plan.add,

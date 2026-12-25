@@ -18,6 +18,8 @@ pub struct Config {
     pub auto_init_max_files: usize,
     /// Whether the SessionStart hook may create a store at a git top level.
     pub auto_init: bool,
+    /// Whether a background process packs the store now and then.
+    pub auto_maintain: bool,
     /// Extra patterns never recorded, on top of `.env*`, `*.pem` and `*.key`.
     pub secret_patterns: Vec<String>,
 }
@@ -30,6 +32,7 @@ impl Default for Config {
             max_file_size: 5 * 1024 * 1024,
             auto_init_max_files: 100_000,
             auto_init: true,
+            auto_maintain: true,
             secret_patterns: Vec::new(),
         }
     }

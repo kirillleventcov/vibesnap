@@ -3,6 +3,7 @@
 mod common;
 use common::Project;
 use serde_json::{Value, json};
+use std::fs;
 
 #[test]
 fn session_start_creates_a_store_at_the_git_top_level() {
@@ -344,4 +345,209 @@ fn replays_a_recorded_claude_code_session() {
             .unwrap()
             .contains("changed 2 files")
     );
+}
+
+#[test]
+fn a_stop_before_any_prompt_is_not_an_error() {
+    let p = Project::git().init();
+    p.hook(json!({"hook_event_name": "Stop"}));
+    assert!(!p.exists(".vibe/hook.log"));
+    assert_eq!(p.json(".", &["status"])["hook_errors"], json!([]));
+}
+
+/// A shell command for which Claude Code lists the changed files.
+fn listed_command(p: &Project, id: &str, path: &str) -> Vec<(String, String)> {
+    p.hook(
+        json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": id,
+        "tool_input": {"command": "x"},
+        "tool_response": {"bashEditDiff": {"changedFiles": [p.path(path)]}}}),
+    );
+    let files = p.log(&[])[0]["files"].clone();
+    let field = |f: &Value, k: &str| f[k].as_str().unwrap().to_string();
+    files
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (field(f, "path"), field(f, "status")))
+        .collect()
+}
+
+#[test]
+fn a_file_that_replaces_a_directory_deletes_what_was_in_it() {
+    let p = Project::bare();
+    p.write("d/x.txt", "x\n");
+    p.write("d/sub/y.txt", "y\n");
+    p.write("d-e.txt", "stays\n");
+    let p = p.init();
+    let pair = |path: &str, status: &str| (path.to_string(), status.to_string());
+
+    fs::remove_dir_all(p.path("d")).unwrap();
+    p.write("d", "now a file\n");
+    let files = listed_command(&p, "t1", "d");
+    let expected = [
+        pair("d", "added"),
+        pair("d/sub/y.txt", "deleted"),
+        pair("d/x.txt", "deleted"),
+    ];
+    assert_eq!(files, expected);
+    assert_eq!(p.json(".", &["status"])["changes"], json!([]));
+
+    // And back.
+    fs::remove_file(p.path("d")).unwrap();
+    p.write("d/x.txt", "x again\n");
+    let files = listed_command(&p, "t2", "d/x.txt");
+    assert_eq!(files, [pair("d", "deleted"), pair("d/x.txt", "added")]);
+    assert_eq!(p.json(".", &["status"])["changes"], json!([]));
+
+    p.ok(".", &["restore", "e:1"]);
+    assert_eq!(p.read("d/sub/y.txt"), "y\n");
+    assert_eq!(p.read("d-e.txt"), "stays\n");
+}
+
+#[test]
+fn nothing_behind_a_link_is_recorded() {
+    let p = Project::bare();
+    p.write("real/deep/x.txt", "x\n");
+    p.write("a/keep.txt", "keep\n");
+    let p = p.init();
+    let events = p.log(&[]).len();
+    std::os::unix::fs::symlink("real", p.path("link")).unwrap();
+    p.ok(".", &["snap"]);
+    p.write("real/deep/x.txt", "changed\n");
+    p.hook(
+        json!({"hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_use_id": "t1",
+        "tool_input": {"file_path": p.path("link/deep/x.txt")}, "tool_response": {}}),
+    );
+    for event in p.log(&[]) {
+        for file in event["files"].as_array().unwrap() {
+            assert!(
+                !file["path"].as_str().unwrap().starts_with("link/"),
+                "{event}"
+            );
+        }
+    }
+    assert!(p.log(&[]).len() > events);
+}
+
+/// (actor, content of `path` after the event, whether it is flagged), oldest first.
+fn versions(p: &Project, path: &str) -> Vec<(String, String, bool)> {
+    let mut log = p.log(&["--", path]);
+    log.reverse();
+    log.iter()
+        .map(|e| {
+            let shown = p.run(".", &["show", &format!("{path}@e:{}", e["seq"])]);
+            let text = String::from_utf8(shown.stdout).unwrap();
+            let actor = e["actor"].as_str().unwrap().to_string();
+            (actor, text, !e["ambiguous"].is_null())
+        })
+        .collect()
+}
+
+#[test]
+fn queued_edits_are_recorded_as_they_happened() {
+    let p = Project::bare();
+    p.write("a.txt", "0\n");
+    p.write("gone.txt", "0\n");
+    let p = p.init();
+    p.prompt("p1");
+    let busy = fs::File::options()
+        .write(true)
+        .open(p.path(".vibe/lock"))
+        .unwrap();
+    busy.lock().unwrap();
+    p.write("a.txt", "1 user\n");
+    p.edit("Edit", "a.txt", "t1", None, || {
+        p.write("a.txt", "2 agent\n")
+    });
+    p.write("a.txt", "3 user\n");
+    p.edit("Edit", "a.txt", "t2", None, || {
+        p.write("a.txt", "4 agent\n")
+    });
+    p.edit("Write", "new.txt", "t3", None, || {
+        p.write("new.txt", "agent\n")
+    });
+    p.write("a.txt", "5 user\n");
+    fs::remove_file(p.path("new.txt")).unwrap();
+    assert_eq!(p.log(&[]).len(), 1);
+    drop(busy);
+    p.prompt("p2");
+
+    let event = |actor: &str, text: &str| (actor.to_string(), text.to_string(), false);
+    let expected = [
+        event("user", "0\n"),
+        event("external", "1 user\n"),
+        event("agent", "2 agent\n"),
+        event("external", "3 user\n"),
+        event("agent", "4 agent\n"),
+        event("external", "5 user\n"),
+    ];
+    assert_eq!(versions(&p, "a.txt"), expected);
+    let expected = [event("agent", "agent\n"), event("external", "")];
+    assert_eq!(versions(&p, "new.txt"), expected);
+}
+
+#[test]
+fn a_late_edit_does_not_undo_what_is_recorded_already() {
+    let p = Project::bare();
+    p.write("a.txt", "0\n");
+    let p = p.init();
+    p.prompt("p1");
+    let lock = fs::File::options()
+        .write(true)
+        .open(p.path(".vibe/lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    p.edit("Edit", "a.txt", "t1", None, || p.write("a.txt", "agent\n"));
+    // Something records the file while the edit still waits in the queue.
+    let inbox = p.path(".vibe/inbox");
+    fs::rename(&inbox, p.path(".vibe/later")).unwrap();
+    drop(lock);
+    p.write("a.txt", "user\n");
+    p.prompt("p2");
+    let _ = fs::remove_dir(&inbox);
+    fs::rename(p.path(".vibe/later"), &inbox).unwrap();
+    p.prompt("p3");
+    let last = versions(&p, "a.txt").pop().unwrap();
+    assert_eq!(last.1, "user\n");
+    assert_eq!(p.json(".", &["status"])["changes"], json!([]));
+}
+
+#[test]
+fn a_deletion_before_an_edit_is_noticed_without_a_cache() {
+    let p = Project::bare();
+    p.write("a.txt", "0\n");
+    let p = p.init();
+    p.prompt("p1");
+    p.ok(".", &["reindex"]); // empties the scan cache, as an upgrade does
+    fs::remove_file(p.path("a.txt")).unwrap();
+    p.edit("Write", "a.txt", "t1", None, || p.write("a.txt", "agent\n"));
+    let actors: Vec<String> = versions(&p, "a.txt").into_iter().map(|v| v.0).collect();
+    assert_eq!(actors, ["user", "external", "agent"]);
+}
+
+#[test]
+fn a_change_between_a_queued_edit_and_the_next_is_not_the_agents() {
+    let p = Project::bare().init();
+    p.prompt("p1");
+    let lock = fs::File::options()
+        .write(true)
+        .open(p.path(".vibe/lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    p.edit("Write", "new.txt", "t1", None, || {
+        p.write("new.txt", "1 agent\n")
+    });
+    fs::remove_file(p.path("new.txt")).unwrap(); // by the user
+    p.edit("Write", "new.txt", "t2", None, || {
+        // This edit is recorded directly, right after the queued one.
+        lock.unlock().unwrap();
+        p.write("new.txt", "2 agent\n")
+    });
+    let event = |actor: &str, text: &str| (actor.to_string(), text.to_string(), false);
+    let expected = [
+        event("agent", "1 agent\n"),
+        event("external", ""),
+        event("agent", "2 agent\n"),
+    ];
+    assert_eq!(versions(&p, "new.txt"), expected);
 }

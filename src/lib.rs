@@ -14,6 +14,7 @@ pub mod paths;
 pub mod refs;
 pub mod store;
 pub mod text;
+pub mod threads;
 pub mod wc;
 
 pub use error::{AppError, Result};
