@@ -145,20 +145,24 @@ secret_patterns = []         # extra patterns never recorded (gitignore syntax)
 
 ## Performance
 
-Measured with `bench/bench.py` on a 4-core Linux container: 20,000 text files (134 MiB) plus 50,000 ignored files in `node_modules/`. Spawning `/bin/true` costs about 1 ms on this machine, which is included in every hook number. CI runs the same benchmark on each pull request.
+Measured with `bench/bench.py` on an 8-core Linux desktop with an SSD (btrfs): 20,000 text files plus 50,000 ignored files in `node_modules/`. The ranges are over several runs. Starting any process costs 0.5 to 1 ms, which is included in every number. CI runs the same benchmark on each pull request.
 
-| Operation | vibesnap 2 | vibesnap 1 | git | Roadmap budget |
+| Operation | vibesnap | vibesnap 2.0.0 | git | Roadmap budget |
 | --- | --- | --- | --- | --- |
-| First snapshot, git repo (seeded from `.git/index`) | 0.25–0.31 s (up to 1.2 s cold, right after the repo was created) | 2.95 s | 4.0–7.5 s (`add -A`) | 0.1 s |
-| First snapshot, no git | 1.4–3.6 s | 2.95 s | — | 3 s |
-| Snapshot with nothing changed | 40–66 ms | 1.56 s | 41–53 ms (`status`) | 50 ms |
-| Edit hook (PostToolUse), median / p95 | 7–10 / 9–14 ms | — | — | 5 ms |
-| Edit hook (PreToolUse), p95 | 4 ms | — | — | 2 ms |
-| Prompt hook (reconcile, nothing changed), p95 | 59–74 ms | — | — | 50 ms |
-| Restore, one file differs | 85–150 ms | 2.27 s (rewrites all) | — | proportional to the change |
-| Store size after `vs gc` | 6.3 MB, of which about 4 MB is the SQLite index | 181 MB | 3.9 MB (`.git`) | no larger than `.git` |
+| First snapshot, git repo (seeded from `.git/index`) | 43–53 ms | 141–145 ms | 1.3 s (`add -A`) | 0.1 s |
+| First snapshot, no git | 0.35–0.38 s | 1.3 s | — | 3 s |
+| Snapshot with nothing changed | 5.6–6.2 ms | 21–22 ms | 26–28 ms (`status`) | 50 ms |
+| Edit hook (PostToolUse), median / p95 | 2.3–2.7 / 3.3 ms | 3.5 / 12–15 ms | — | 5 ms |
+| Edit hook (PreToolUse), p95 | 2.3 ms | 1.9 ms | — | 2 ms |
+| Prompt hook (reconcile, nothing changed), p95 | 7.2–7.7 ms | 20–23 ms | — | 50 ms |
+| `vs diff --stat` over 50 events | 7.1–7.7 ms | 38–41 ms | — | — |
+| Restore, one file differs | 20–22 ms | 37–42 ms | — | proportional to the change |
+| Store size, in a git repo | 2.8–3.0 MB | 8.4 MB (6.4 MB after `vs gc`) | 4.6 MB (`.git`) | no larger than `.git` |
+| Store size, no git | 2.8 MB | 114 MB (6.3 MB after `vs gc`) | — | — |
 
-Ranges are across runs on this (noisy) machine. Where a budget is missed: the no-op snapshot and the prompt hook are bound by the parallel stat walk (about 40 ms for 20,000 files here, which a file watcher would remove), and the edit hooks by process start-up, opening SQLite and writing the event's objects. Set `VIBESNAP_TRACE=1` to print where a scan or hook spends its time.
+A long history stays small too: after 10,000 edits of 50 files, `.vibe` takes 12 MB on disk in 775 files, where 2.0.0 took 202 MB in 50,128 files.
+
+What is left of a hook is mostly process start-up, opening SQLite and writing the event's objects; a scan is bound by one `stat` per recorded file. Set `VIBESNAP_TRACE=1` to print where a scan or hook spends its time.
 
 ## Not done yet
 

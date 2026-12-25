@@ -6,9 +6,9 @@ Usage: bench.py <vs binary> <work dir> [files]
 Builds a tree of N text files (default 20,000, about 6.7 KB each, 134 MiB) plus
 50,000 ignored files in node_modules/, commits it to git, and times:
 first snapshot (with and without git), no-op snapshot, one-file hook capture,
-restore, and store size. Prints a table and writes results.json.
+queries, restore, and store size. Prints a table and writes results.json.
 """
-import json, os, random, shutil, statistics, subprocess, sys, time
+import fcntl, json, os, random, shutil, statistics, subprocess, sys, time
 
 VS, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 N = int(sys.argv[3]) if len(sys.argv) > 3 else 20000
@@ -67,6 +67,15 @@ def du(path):
     return total
 
 
+def settle(root):
+    """Waits for the packing that vibesnap does in the background."""
+    lock = os.path.join(root, ".vibe/maintain.lock")
+    time.sleep(0.2)
+    if os.path.exists(lock):
+        with open(lock) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(os.path.join(WORK, "home"))
@@ -85,8 +94,12 @@ def main():
     run(["git", "update-index", "-q", "--refresh"], tree)
     results["git status"] = statistics.median(times(["git", "status", "--short"], tree, 5))
 
+    # Or the first snapshots wait for the disk to take in what was just written.
+    os.sync()
     results["first snapshot (git repo, seeded from index)"], _ = run([VS, "init"], tree)
+    settle(tree)
     results["first snapshot (no git)"], _ = run([VS, "init"], plain)
+    settle(plain)
     noop = times([VS, "snap"], tree, 20)
     results["no-op snapshot (median)"] = statistics.median(noop)
     results["no-op snapshot (p95)"] = p(noop, 0.95)
@@ -117,9 +130,13 @@ def main():
     touch(99)
     results["snapshot after a one-file change"], _ = run([VS, "snap"], tree)
 
+    results["diff --stat over 50 events (median)"] = statistics.median(
+        times([VS, "diff", "@-50", "@", "--stat"], tree, 5))
+    results["blame, 100 edits (median)"] = statistics.median(times([VS, "blame", "d000/s00/f0.txt"], tree, 5))
     results["restore 50 events back (1 file differs)"], _ = run([VS, "restore", "@-50"], tree)
     results["restore back"], _ = run([VS, "restore", "@-1"], tree)
 
+    settle(tree)
     results["store size (.vibe), bytes"] = du(os.path.join(tree, ".vibe"))
     results[".git size, bytes"] = du(os.path.join(tree, ".git"))
     results["store size without git, bytes"] = du(os.path.join(plain, ".vibe"))
