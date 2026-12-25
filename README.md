@@ -21,7 +21,7 @@ Nothing has to remember to snapshot. Hooks record changes; the history is querie
 ## Install
 
 ```bash
-cargo install vibesnap          # installs `vs` and `vibesnap` (same binary)
+cargo install vibesnap          # installs `vs`, and `vibesnap` as another name for it
 ```
 
 Then hook it into Claude Code, either as a plugin:
@@ -96,10 +96,10 @@ Most of the time you do nothing. When you want to look back:
 | `vs overlaps [--since ref]` | Lines one agent wrote that another then changed |
 | `vs commit [span] [-m msg] [--include-mixed] [--exclude path]` | Commit only the files agents changed, through `git commit` so your git hooks run |
 | `vs gc [--keep 7d]` | Drop unlabelled history past the retention window and repack |
-| `vs reindex`, `vs doctor` | Rebuild the index from the ledger; check the store |
+| `vs reindex`, `vs doctor` | Repair the ledger and rebuild the index from it; check the store |
 | `vs init [path]`, `vs reset --confirm` | Create or delete a store |
 | `vs install claude [--project] [--uninstall]` | Install the hooks and skill |
-| `vs hook claude` | Internal: handles one hook payload on stdin |
+| `vs hook claude`, `vs maintain` | Internal: handle one hook payload on stdin; pack the store |
 
 For scripts and agents: nothing prompts; every command takes `--json` (one object with `"v": 1`; `log` prints one per line); paths resolve against the current directory; exit codes are 0 (ok, including "nothing changed"), 1 (error), 2 (usage) and 3 (refused because of a conflict). Diffs and file contents stop at `--max-lines` (default 400) and say how to see more.
 
@@ -112,16 +112,18 @@ For scripts and agents: nothing prompts; every command takes `--json` (one objec
   objects/      git objects; objects/info/alternates points at .git/objects
   refs/vibesnap/ledger         one commit per event; its tree is the state after the event
   refs/vibesnap/labels/<name>  labels
-  index.db      SQLite: events, paths per event, turns/sessions/subagents, stat cache
+  index.db      SQLite: events, paths per event, turns/sessions/subagents, scan cache
   hook.log      hook errors; inbox/ holds hook events queued while the store was busy
+  damaged/      damaged object files that a repair took out of use, if there were any
   v1/           the old store, if this one was upgraded from vibesnap 1
 ```
 
 Plain git can read the history: `git --git-dir=.vibe log --stat`.
 
 - **Capture.** Before an agent acts (a new prompt, a shell command), vibesnap records whatever changed since the last event as `external`. The agent's own event then holds only its own change. Edit tools are recorded from the file path in the hook payload, without walking the tree; shell commands use the changed-file list Claude Code provides when it has one, otherwise a scan. Every event carries the session, turn, subagent and tool call that caused it. Prompt text is never stored.
-- **Speed.** A stat cache (mtime, ctime, size, inode, mode, blob ID per file, with git's "racy" rule) means unchanged files are never read; a scan is a parallel stat walk that prunes ignored directories. In a git repository the first scan takes blob IDs from `.git/index`, and blobs git already has are borrowed rather than copied. A one-file event writes only the trees on that file's path.
-- **Safety.** Objects are written by temp file and rename, then the ledger ref moves by compare-and-swap, then the index commits; if a crash interrupts, the next write catches the index up from the ledger. One writer at a time (a lock on `.vibe/lock`); hooks never wait on it for more than 50 ms, they queue instead. `.vibe`, `.git`, nested repositories, `.env*`, `*.pem`, `*.key` and files over 5 MB are never recorded. `restore` and `undo` record everything first (including files an agent is about to edit), decide which paths they may touch before touching any, and never write or delete ignored, secret, oversized or unreadable files, or anything behind a symlinked directory.
+- **Speed.** The scan cache holds, per directory, the directory's own stat and those of the files recorded in it (with git's "racy" rule). While a directory's stat stays the same nothing was added to or removed from it, so a scan does not list directories or match ignore rules again: it only checks the recorded files, on several threads, and never looks at ignored ones. A new session and `restore` list everything regardless, and so does every scan on network file systems. In a git repository the first scan takes blob IDs from `.git/index`, and blobs git already has are borrowed rather than copied. A one-file event writes only the trees on that file's path.
+- **Size.** Many new objects at once go into one git pack instead of a file each. Every couple of dozen edits a hook starts `vs maintain`, a low-priority background process that checkpoints the index and, now and then, has git pack the store with deltas. It never drops history, and hooks do not wait for it (`auto_maintain = false` turns it off). An event that changes more than 200 files is not listed per file in the index; its files are found by comparing its trees.
+- **Safety.** Objects are written by temp file and rename, then the ledger ref moves by compare-and-swap, then the index commits; if a crash interrupts, the next write catches the index up from the ledger. Objects are not fsynced on every edit, so a power cut can take the last seconds of history. The first session after a reboot therefore checks the store. If something is damaged, it saves what can still be read, moves the damaged files to `.vibe/damaged`, goes back to the last whole event and says so in `vs doctor`; your own files are not touched. `vs reindex` does the same at any time. One writer at a time (a lock on `.vibe/lock`); hooks never wait on it for more than 50 ms, they queue instead. A queued edit carries what it left in the file, so it is recorded as it happened even if the file changes again before then. `.vibe`, `.git`, nested repositories, `.env*`, `*.pem`, `*.key`, ignored files and files over 5 MB are never recorded. `restore` and `undo` record everything first (including files an agent is about to edit), decide which paths they may touch before touching any, and never write or delete ignored, secret, oversized or unreadable files, or anything behind a symlinked directory.
 - **Borrowed objects.** Trees are always stored in `.vibe`. File contents git already has are borrowed through alternates until `vs gc`, which packs everything the ledger and labels reach into the store itself; labels copy what they borrow right away. Until then, if git prunes an object vibesnap borrowed (only after it became unreachable in git, e.g. an amended commit, and git's two-week grace period, or `git gc --prune=now`), `vs doctor` reports it.
 - **Seeding.** The first scan trusts `.git/index` only when git stores files byte for byte: not with `core.autocrlf`, `.gitattributes` (filters such as git-lfs, `eol`, encodings) or config includes. Otherwise it hashes every file, which is only slower.
 - **Retention.** `vs gc` keeps 7 days of history by default and everything that a label points at. The pruned ledger starts from a boundary commit holding the state before the first kept event, so that event can still be diffed and undone.
@@ -137,25 +139,30 @@ retention_days = 7
 max_file_size = 5242880      # bytes; larger files are not recorded
 auto_init = true             # let the SessionStart hook create a store at a git top level
 auto_init_max_files = 100000 # ...but not in bigger repositories
+auto_maintain = true         # pack the store in the background now and then
 secret_patterns = []         # extra patterns never recorded (gitignore syntax)
 ```
 
 ## Performance
 
-Measured with `bench/bench.py` on a 4-core Linux container: 20,000 text files (134 MiB) plus 50,000 ignored files in `node_modules/`. Spawning `/bin/true` costs about 1 ms on this machine, which is included in every hook number. CI runs the same benchmark on each pull request.
+Measured with `bench/bench.py` on an 8-core Linux desktop with an SSD (btrfs): 20,000 text files plus 50,000 ignored files in `node_modules/`. The ranges are over several runs. Starting any process costs 0.5 to 1 ms, which is included in every number. CI runs the same benchmark on each pull request.
 
-| Operation | vibesnap 2 | vibesnap 1 | git | Roadmap budget |
+| Operation | vibesnap 2.1.0 | vibesnap 2.0.0 | git | Roadmap budget |
 | --- | --- | --- | --- | --- |
-| First snapshot, git repo (seeded from `.git/index`) | 0.25–0.31 s (up to 1.2 s cold, right after the repo was created) | 2.95 s | 4.0–7.5 s (`add -A`) | 0.1 s |
-| First snapshot, no git | 1.4–3.6 s | 2.95 s | — | 3 s |
-| Snapshot with nothing changed | 40–66 ms | 1.56 s | 41–53 ms (`status`) | 50 ms |
-| Edit hook (PostToolUse), median / p95 | 7–10 / 9–14 ms | — | — | 5 ms |
-| Edit hook (PreToolUse), p95 | 4 ms | — | — | 2 ms |
-| Prompt hook (reconcile, nothing changed), p95 | 59–74 ms | — | — | 50 ms |
-| Restore, one file differs | 85–150 ms | 2.27 s (rewrites all) | — | proportional to the change |
-| Store size after `vs gc` | 6.3 MB, of which about 4 MB is the SQLite index | 181 MB | 3.9 MB (`.git`) | no larger than `.git` |
+| First snapshot, git repo (seeded from `.git/index`) | 43–53 ms | 141–145 ms | 1.3 s (`add -A`) | 0.1 s |
+| First snapshot, no git | 0.35–0.38 s | 1.3 s | — | 3 s |
+| Snapshot with nothing changed | 5.6–6.2 ms | 21–22 ms | 26–28 ms (`status`) | 50 ms |
+| Edit hook (PostToolUse), median / p95 | 2.3–2.7 / 3.3 ms | 3.5 / 12–15 ms | — | 5 ms |
+| Edit hook (PreToolUse), p95 | 2.3 ms | 1.9 ms | — | 2 ms |
+| Prompt hook (reconcile, nothing changed), p95 | 7.2–7.7 ms | 20–23 ms | — | 50 ms |
+| `vs diff --stat` over 50 events | 7.1–7.7 ms | 38–41 ms | — | — |
+| Restore, one file differs | 20–22 ms | 37–42 ms | — | proportional to the change |
+| Store size, in a git repo | 2.8–3.0 MB | 8.4 MB (6.4 MB after `vs gc`) | 4.6 MB (`.git`) | no larger than `.git` |
+| Store size, no git | 2.8 MB | 114 MB (6.3 MB after `vs gc`) | — | — |
 
-Ranges are across runs on this (noisy) machine. Where a budget is missed: the no-op snapshot and the prompt hook are bound by the parallel stat walk (about 40 ms for 20,000 files here, which a file watcher would remove), and the edit hooks by process start-up, opening SQLite and writing the event's objects. Set `VIBESNAP_TRACE=1` to print where a scan or hook spends its time.
+A long history stays small too: after 10,000 edits of 50 files, `.vibe` takes 12 MB on disk in 775 files, where 2.0.0 took 202 MB in 50,128 files.
+
+What is left of a hook is mostly process start-up, opening SQLite and writing the event's objects; a scan is bound by one `stat` per recorded file. Set `VIBESNAP_TRACE=1` to print where a scan or hook spends its time.
 
 ## Not done yet
 
@@ -166,7 +173,13 @@ From the roadmap, still open:
 - `vs blame --format agent-trace`.
 - In SHA-256 git repositories nothing is borrowed from `.git` (gitoxide's SHA-256 support is incomplete), so the store holds its own copies.
 
-## Upgrading from vibesnap 1
+## Upgrading
+
+### From 2.0.0
+
+2.1.0 converts the index of a store the first time it opens it. 2.0.0 cannot read that store afterwards.
+
+### From vibesnap 1
 
 The first `vs` command in a v1 project moves the old store to `.vibe/v1` and imports every checkpoint as a label `v1-<ID>` (`vs label` lists them). v1 could not tell whether a checkpoint covered the whole tree, so restoring an imported label writes its files but deletes nothing. Tracks, `branch`, `switch` and the interactive pickers are gone; labels and refs replace them.
 

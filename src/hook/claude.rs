@@ -5,22 +5,26 @@
 //! event then holds only its own changes.
 
 use super::{drain_inbox, enqueue, log_error};
-use crate::error::{Result, msg};
+use crate::error::{AppError, Result, msg};
 use crate::fsutil::now_ns;
 use crate::paths::resolve_from;
-use crate::store::Store;
 use crate::store::index;
-use crate::store::ledger::{self, CacheRow, EventMeta};
+use crate::store::ledger::{self, EventMeta};
 use crate::store::lock::{self, WriteLock};
-use crate::store::odb::{self, Entry};
-use crate::wc::scan::{self, FileStat, mode_of, new_oracle, read_paths, read_recorded, reconcile};
+use crate::store::odb::{Entry, MODE_FILE, parse_oid};
+use crate::store::{Store, maintain};
+use crate::wc::dir::{Dir, FileStat, mode_of};
+use crate::wc::scan::{self, new_oracle, read_paths, reconcile, reconcile_as};
+use crate::wc::state::{self, CacheUpdate};
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const EDIT_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "NotebookEdit"];
 const LOCK_WAIT: Duration = Duration::from_millis(50);
+const LATE: &str = "recorded late while the store was busy; may include other changes";
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
@@ -55,26 +59,42 @@ pub fn handle(input: &str) -> Result<Option<String>> {
             // Apply queued edits first so they land inside the turn being closed;
             // if the store stays busy, close the turn anyway.
             let lock = lock::try_lock_for(&store.vibe, LOCK_WAIT)?;
-            if let Some(lock) = &lock {
-                drain_inbox(&mut store, lock)?;
+            if let Some(lock) = &lock
+                && let Err(e) = drain_inbox(&mut store, lock)
+            {
+                log_error(&store, &event, &e);
             }
-            return apply(&mut store, lock.as_ref(), &payload, false);
+            return apply(&mut store, lock.as_ref(), &payload, None);
         }
         if needs_lock(&payload) {
             match lock::try_lock_for(&store.vibe, LOCK_WAIT)? {
                 Some(lock) => {
-                    drain_inbox(&mut store, &lock)?;
-                    apply(&mut store, Some(&lock), &payload, false)
+                    let record = |store: &mut Store| {
+                        drain_inbox(store, &lock)?;
+                        apply(store, Some(&lock), &payload, None)
+                    };
+                    let result = record(&mut store);
+                    // Objects can be missing after a power cut. Repair the
+                    // ledger rather than fail on every event from now on.
+                    if let Err(AppError::Git(_)) = &result
+                        && let Some(what) = ledger::recover(&mut store, &lock)?
+                    {
+                        log_error(&store, &event, &format!("repaired the ledger: {what}"));
+                        return record(&mut store);
+                    }
+                    result
                 }
                 None => {
-                    enqueue(&store, "claude", &payload)?;
+                    let left = left_behind(&store, &payload).unwrap_or_default();
+                    enqueue(&store, "claude", &payload, left)?;
                     Ok(None)
                 }
             }
         } else {
-            apply(&mut store, None, &payload, false)
+            apply(&mut store, None, &payload, None)
         }
     })();
+    maintain::start_if_due(&store);
     if trace {
         eprintln!("trace: hook done {:?}", t0.elapsed());
     }
@@ -111,19 +131,9 @@ fn auto_init_root(cwd: &Path) -> Option<PathBuf> {
         .ancestors()
         .find(|d| d.join(".git").exists())?
         .to_path_buf();
-    let mut count = 0usize;
-    let walker = ignore::WalkBuilder::new(&top)
-        .hidden(false)
-        .require_git(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    for entry in walker.flatten() {
-        if entry.file_type().is_some_and(|t| t.is_file()) {
-            count += 1;
-            if count > config.auto_init_max_files {
-                return None;
-            }
-        }
+    let max = config.auto_init_max_files;
+    if scan::count_files(&top, &config, max) > max {
+        return None;
     }
     Some(top)
 }
@@ -182,6 +192,7 @@ fn meta_for(store: &Store, payload: &Value, cause: &str, actor: &str) -> Result<
         },
         note: None,
         ambiguous: None,
+        at_ns: None,
     })
 }
 
@@ -210,11 +221,12 @@ fn require(lock: Option<&WriteLock>) -> Result<&WriteLock> {
 }
 
 /// Handles one payload. `lock` is held for the events that write to the ledger.
+/// `late` is set for one that had to be queued.
 pub fn apply(
     store: &mut Store,
     lock: Option<&WriteLock>,
     payload: &Value,
-    queued: bool,
+    late: Option<&Late>,
 ) -> Result<Option<String>> {
     let event = str_of(payload, "hook_event_name").unwrap_or_default();
     let session = str_of(payload, "session_id").map(String::from);
@@ -235,7 +247,13 @@ pub fn apply(
                 ));
             }
             let lock = require(lock)?;
-            reconcile(store, lock, &EventMeta::cause("external", "external"))?;
+            if let Some(what) = ledger::check_after_reboot(store, lock)? {
+                log_error(store, event, &format!("repaired the ledger: {what}"));
+            }
+            // A session starts from a full look at the tree, in case something
+            // got past the scan cache.
+            let external = EventMeta::cause("external", "external");
+            reconcile_as(store, lock, &external, true)?;
             open_session(store, session.as_deref())?;
             Ok(None)
         }
@@ -270,7 +288,7 @@ pub fn apply(
         }
         "PreToolUse" => {
             let tool = tool_name(payload);
-            if tool == "Bash" && queued {
+            if tool == "Bash" && late.is_some() {
                 // Applied late, this scan would record the command's own
                 // changes as external. Skip it and flag the command instead.
                 if let Some(id) = str_of(payload, "tool_use_id") {
@@ -301,10 +319,10 @@ pub fn apply(
             if EDIT_TOOLS.contains(&tool) {
                 let lock = require(lock)?;
                 if let Some(rel) = tool_path(store, payload) {
-                    record_edit(store, lock, payload, &rel, queued)?;
+                    record_edit(store, lock, payload, &rel, late)?;
                 }
             } else if tool == "Bash" {
-                record_bash(store, require(lock)?, payload, queued)?;
+                record_bash(store, require(lock)?, payload, late.is_some())?;
             }
             Ok(None)
         }
@@ -363,10 +381,10 @@ pub fn apply(
             store
                 .db
                 .execute("DELETE FROM intents WHERE session_id IS ?1", [&session])?;
-            if queued {
+            let Some((_, turn)) = turn.filter(|_| late.is_none()) else {
                 return Ok(None);
-            }
-            let Some(offer) = crate::commit::offer(store, turn.map(|(_, n)| n))? else {
+            };
+            let Some(offer) = crate::commit::offer(store, turn)? else {
                 return Ok(None);
             };
             let ask_agent = store.config.commit_offer == "ask-agent"
@@ -405,36 +423,53 @@ fn open_intent(
     agent_id: Option<&str>,
     session: Option<&str>,
 ) -> Result<()> {
-    let abs = store.root.join(rel);
-    let pre = match std::fs::symlink_metadata(&abs) {
-        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
-            let cached = scan::cached(store, rel)?;
-            let stat = FileStat::of(&meta, i64::MAX);
-            match cached {
-                Some(c)
-                    if !c.stat.racy && same(&c.stat, &stat) && c.entry.mode == mode_of(&meta) =>
-                {
-                    Some(c.entry)
-                }
-                _ => {
-                    let content = read_recorded(&abs, &meta)?;
-                    Some(Entry {
-                        oid: odb::write_blob(store.repo()?, &content)?,
-                        mode: mode_of(&meta),
-                    })
-                }
-            }
-        }
-        _ => None,
+    let root = Dir::root(&store.root)?;
+    let Ok(now) = scan::look_up(&root, rel) else {
+        return Ok(()); // the tool cannot get there either
     };
+    let (known, head, unsure) = {
+        let tx = store.db.unchecked_transaction()?;
+        let known = state::file(&tx, rel)?;
+        let unsure = known.is_none() && state::is_empty(&tx)?;
+        (known, index::head(&tx)?, unsure)
+    };
+    let clean = match (&known, &now) {
+        (Some(Some(stat)), Some(now)) => *stat == FileStat::new(now),
+        (None, None) => !unsure,
+        _ => false,
+    };
+    let mut changed = None;
+    if !clean {
+        let mut oracle = new_oracle(store);
+        let left_out = match known {
+            Some(_) => oracle.is_withheld(rel),
+            None => oracle.is_excluded(rel),
+        };
+        if left_out {
+            return Ok(()); // never recorded, so not even noted
+        }
+        let odb = store.odb()?;
+        let now = match now.as_ref().and_then(mode_of) {
+            Some(mode) => Some(scan::store_file(store, odb, rel, mode)?),
+            None => None,
+        };
+        let recorded = match head {
+            Some(head) => odb.entry_at(head.tree, rel)?,
+            None => None,
+        };
+        changed = (now != recorded).then_some(now);
+    }
+    let pre = changed.flatten();
     store.db.execute(
-        "INSERT OR REPLACE INTO intents (tool_use_id, path, opened_ns, pre_oid, pre_mode, agent_id, session_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT OR REPLACE INTO intents (tool_use_id, path, opened_ns, pre_seq, pre_changed, pre_oid, pre_mode, agent_id, session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             tool_use_id,
             rel,
             now_ns(),
-            pre.map(|e| e.oid.to_string()),
+            head.map_or(0, |h| h.seq),
+            changed.is_some(),
+            pre.as_ref().map(|e| e.oid.as_slice()),
             pre.map(|e| e.mode),
             agent_id,
             session
@@ -443,8 +478,153 @@ fn open_intent(
     Ok(())
 }
 
-fn same(a: &FileStat, b: &FileStat) -> bool {
-    a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns && a.size == b.size && a.ino == b.ino
+/// If the file already differed from the ledger when the tool call began, returns
+/// the change that someone else made to it, and when the call began.
+fn change_before_edit(
+    store: &mut Store,
+    lock: &WriteLock,
+    tool_use_id: &str,
+    rel: &str,
+) -> Result<Option<(ledger::FileChange, i64)>> {
+    let intent = store
+        .db
+        .query_row(
+            "SELECT opened_ns, pre_seq, pre_changed, pre_oid, pre_mode FROM intents WHERE tool_use_id = ?1",
+            [tool_use_id],
+            |r| {
+                let mode: Option<u32> = r.get(4)?;
+                let noted = index::oid_at(r, 3)?.map(|oid| Entry {
+                    oid,
+                    mode: mode.unwrap_or(MODE_FILE),
+                });
+                let opened_ns: i64 = r.get(0)?;
+                let changed: bool = r.get(2)?;
+                Ok((opened_ns, r.get::<_, i64>(1)?, changed.then_some(noted)))
+            },
+        )
+        .optional()?;
+    let Some((opened_ns, seq, noted)) = intent else {
+        return Ok(None);
+    };
+    let tip = ledger::tip(store, lock)?;
+    if noted.is_none() && seq == tip.seq {
+        return Ok(None);
+    }
+    let odb = store.odb()?;
+    let pre = match noted {
+        // `vs gc` may have dropped it as unreachable in the meantime.
+        Some(Some(entry)) if !odb.has_object(entry.oid) => return Ok(None),
+        Some(noted) => noted,
+        // It was as recorded then. A queued edit from before this one may have
+        // been recorded since.
+        None => match index::event(&store.db, seq)? {
+            Some(event) => odb.entry_at(event.after_tree, rel)?,
+            None => return Ok(None),
+        },
+    };
+    let recorded = odb.entry_at(tip.tree, rel)?;
+    if pre == recorded || moved_on(store, rel, opened_ns, recorded)? {
+        return Ok(None);
+    }
+    let change = ledger::FileChange {
+        path: rel.to_string(),
+        before: recorded,
+        after: pre,
+    };
+    Ok(Some((change, opened_ns)))
+}
+
+/// Whether what is recorded for a file has changed since a point in time. Then
+/// the ledger is ahead of anything noted at that time.
+fn moved_on(store: &Store, rel: &str, since_ns: i64, recorded: Option<Entry>) -> Result<bool> {
+    let seq: Option<i64> = store
+        .db
+        .query_row(
+            "SELECT seq FROM events WHERE ts_ns <= ?1 ORDER BY seq DESC LIMIT 1",
+            [since_ns],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match seq.map(|seq| index::event(&store.db, seq)).transpose()? {
+        Some(Some(then)) => Ok(store.odb()?.entry_at(then.after_tree, rel)? != recorded),
+        _ => Ok(true),
+    }
+}
+
+/// An event that is recorded some time after it happened, because the store was
+/// busy.
+pub struct Late {
+    /// When it was queued.
+    pub queued_ns: i64,
+    /// What the edit left in its file, if that was noted.
+    pub left: Option<Left>,
+}
+
+/// A file right after an edit. By the time a queued edit is recorded, someone
+/// else may have changed the file again.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum Left {
+    File { blob: String, mode: u32 },
+    Gone,
+}
+
+/// Notes what an edit left behind, before it is queued. The blob needs no lock.
+fn left_behind(store: &Store, payload: &Value) -> Result<Option<Left>> {
+    if str_of(payload, "hook_event_name") != Some("PostToolUse")
+        || !EDIT_TOOLS.contains(&tool_name(payload))
+    {
+        return Ok(None);
+    }
+    let Some(rel) = tool_path(store, payload) else {
+        return Ok(None);
+    };
+    if new_oracle(store).is_excluded(&rel) {
+        return Ok(None);
+    }
+    let Some(st) = scan::look_up(&Dir::root(&store.root)?, &rel)? else {
+        return Ok(Some(Left::Gone));
+    };
+    let Some(mode) = mode_of(&st) else {
+        return Ok(None);
+    };
+    let entry = scan::store_file(store, store.odb()?, &rel, mode)?;
+    Ok(Some(Left::File {
+        blob: entry.oid.to_string(),
+        mode,
+    }))
+}
+
+/// The change a queued edit made, going by what it left behind. None if that is
+/// not known, or if the ledger has something newer for the file already.
+fn change_by_late_edit(
+    store: &mut Store,
+    lock: &WriteLock,
+    rel: &str,
+    late: &Late,
+) -> Result<Option<ledger::FileChange>> {
+    let after = match &late.left {
+        None => return Ok(None),
+        Some(Left::Gone) => None,
+        Some(Left::File { blob, mode }) => Some(Entry {
+            oid: parse_oid(blob)?,
+            mode: *mode,
+        }),
+    };
+    let tip = ledger::tip(store, lock)?;
+    let odb = store.odb()?;
+    // `vs gc` may have dropped it as unreachable in the meantime.
+    if after.is_some_and(|e| !odb.has_object(e.oid)) {
+        return Ok(None);
+    }
+    let before = odb.entry_at(tip.tree, rel)?;
+    if moved_on(store, rel, late.queued_ns, before)? {
+        return Ok(None);
+    }
+    Ok(Some(ledger::FileChange {
+        path: rel.to_string(),
+        before,
+        after,
+    }))
 }
 
 fn record_edit(
@@ -452,62 +632,45 @@ fn record_edit(
     lock: &WriteLock,
     payload: &Value,
     rel: &str,
-    queued: bool,
+    late: Option<&Late>,
 ) -> Result<()> {
-    let tool_use_id = str_of(payload, "tool_use_id");
-    let intent: Option<(Option<String>, Option<u32>)> = match tool_use_id {
-        Some(id) => store
-            .db
-            .query_row(
-                "SELECT pre_oid, pre_mode FROM intents WHERE tool_use_id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?,
+    // Not known to be right, so the next scan has to read the file.
+    let read_again = |change: &ledger::FileChange| {
+        CacheUpdate::File(change.path.clone(), change.after.map(|_| None))
+    };
+    let known = match late {
+        Some(late) => change_by_late_edit(store, lock, rel, late)?.is_some(),
+        None => true,
+    };
+    if known
+        && let Some(id) = str_of(payload, "tool_use_id")
+        && let Some((change, opened_ns)) = change_before_edit(store, lock, id, rel)?
+    {
+        let cache = read_again(&change);
+        let mut meta = meta_for(store, payload, "external", "external")?;
+        meta.at_ns = late.map(|_| opened_ns);
+        meta.note = Some("changed before the agent's edit".into());
+        ledger::record(store, lock, &meta, &[change], &[cache])?;
+    }
+    let mut meta = meta_for(store, payload, cause_of(tool_name(payload)), "agent")?;
+    let late_change = match late {
+        Some(late) => change_by_late_edit(store, lock, rel, late)?,
         None => None,
     };
-    if let Some(id) = tool_use_id {
-        store
-            .db
-            .execute("DELETE FROM intents WHERE tool_use_id = ?1", [id])?;
-    }
-    // A queued event is applied late, when the file may have moved on; the
-    // pre-state check would then misfire, so it is only done live.
-    if let (Some((pre_oid, pre_mode)), false) = (intent, queued) {
-        let pre = match pre_oid {
-            Some(oid) => Some(Entry {
-                oid: odb::parse_oid(&oid)?,
-                mode: pre_mode.unwrap_or(odb::MODE_FILE),
-            }),
-            None => None,
-        };
-        let recorded = scan::cached(store, rel)?.map(|c| c.entry);
-        if pre != recorded {
-            let change = ledger::FileChange {
-                path: rel.to_string(),
-                before: recorded,
-                after: pre,
-            };
-            let unknown_stat = FileStat {
-                mtime_ns: -1,
-                ctime_ns: -1,
-                size: -1,
-                ino: -1,
-                racy: true,
-            };
-            let row = CacheRow {
-                path: rel.to_string(),
-                value: pre.map(|e| (unknown_stat, e)),
-            };
-            let mut meta = meta_for(store, payload, "external", "external")?;
-            meta.note = Some("changed before the agent's edit".into());
-            ledger::record(store, lock, &meta, &[change], &[row])?;
+    let (changes, cache) = match late_change {
+        Some(change) => {
+            meta.at_ns = late.map(|late| late.queued_ns);
+            let cache = read_again(&change);
+            (vec![change], vec![cache])
         }
-    }
-    let mut oracle = new_oracle(store);
-    let (changes, rows) = read_paths(store, &[rel.to_string()], &mut oracle)?;
-    let meta = meta_for(store, payload, cause_of(tool_name(payload)), "agent")?;
-    ledger::record(store, lock, &meta, &changes, &rows)?;
+        None => {
+            if late.is_some() {
+                meta.ambiguous = Some(LATE.into());
+            }
+            read_paths(store, lock, &[rel.to_string()])?
+        }
+    };
+    ledger::record(store, lock, &meta, &changes, &cache)?;
     Ok(())
 }
 
@@ -523,8 +686,7 @@ fn record_bash(store: &mut Store, lock: &WriteLock, payload: &Value, queued: boo
         None => false,
     };
     if queued || unseparated {
-        meta.ambiguous =
-            Some("recorded late while the store was busy; may include other changes".into());
+        meta.ambiguous = Some(LATE.into());
     }
     let diff = payload
         .get("tool_response")
@@ -557,9 +719,8 @@ fn record_bash(store: &mut Store, lock: &WriteLock, payload: &Value, queued: boo
     }
     match listed {
         Some(paths) => {
-            let mut oracle = new_oracle(store);
-            let (changes, rows) = read_paths(store, &paths, &mut oracle)?;
-            ledger::record(store, lock, &meta, &changes, &rows)?;
+            let (changes, cache) = read_paths(store, lock, &paths)?;
+            ledger::record(store, lock, &meta, &changes, &cache)?;
         }
         None => {
             reconcile(store, lock, &meta)?;

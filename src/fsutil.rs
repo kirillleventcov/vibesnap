@@ -61,3 +61,29 @@ pub fn remove_empty_parents(root: &Path, file: &Path) {
 pub fn now_ns() -> i64 {
     chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
 }
+
+/// Differs each time the system starts.
+pub fn boot_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut time: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut size = size_of::<libc::timeval>();
+        // SAFETY: `time` has room for `size` bytes, and nothing is set.
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&raw mut time).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // Minutes, because adjusting the clock moves it a little.
+        (status == 0).then(|| (time.tv_sec / 60).to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(id.trim().to_string())
+    }
+}

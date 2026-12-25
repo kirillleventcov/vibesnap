@@ -1,40 +1,23 @@
 //! Read-only commands: diff, log, show, blame, recap, overlaps.
 
 use super::out::{Budget, Out, clock_of, time_of};
-use super::record::{recorded_map, resolve_scope};
+use super::record::resolve_scope;
 use crate::error::{AppError, Result};
 use crate::paths::{in_scope, resolve_user_path};
 use crate::refs::{self, Target};
-use crate::store::Store;
 use crate::store::index::{self, Event, PathRow};
-use crate::store::odb::{self, Entry};
+use crate::store::odb::{Entry, MODE_LINK, Odb};
+use crate::store::{Store, ledger};
 use crate::text::{self, human_size, is_binary};
-use crate::wc::scan;
+use crate::threads;
+use crate::wc::scan::{self, ScanMode};
 use colored::Colorize;
+use gix::ObjectId;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-/// The files of a side, by path.
-fn side_files(store: &Store, side: &Target, scope: &[String]) -> Result<BTreeMap<String, Entry>> {
-    match side {
-        Target::State(s) => odb::flatten_scoped(store.repo()?, s.tree, scope),
-        Target::Worktree => {
-            let mut map = recorded_map(store)?;
-            let result = scan::scan(store, &Default::default(), false)?;
-            for c in result.changes {
-                match c.after {
-                    Some(e) => map.insert(c.path, e),
-                    None => map.remove(&c.path),
-                };
-            }
-            map.retain(|p, _| in_scope(p, scope));
-            Ok(map)
-        }
-    }
-}
 
 pub struct FileDiff {
     pub path: String,
@@ -48,32 +31,28 @@ fn changed_files(
     to: &Target,
     scope: &[String],
 ) -> Result<Vec<FileDiff>> {
-    let mut out = Vec::new();
-    if let (Target::State(a), Target::State(b)) = (from, to) {
-        for c in odb::diff_trees(store.repo()?, a.tree, b.tree)? {
-            if in_scope(&c.path, scope) {
-                out.push(FileDiff {
-                    path: c.path,
-                    before: c.before,
-                    after: c.after,
-                });
-            }
-        }
-    } else {
-        let a = side_files(store, from, scope)?;
-        let b = side_files(store, to, scope)?;
-        let paths: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
-        for path in paths {
-            let (x, y) = (a.get(path).copied(), b.get(path).copied());
-            if x != y {
-                out.push(FileDiff {
-                    path: path.clone(),
-                    before: x,
-                    after: y,
-                });
-            }
-        }
-    }
+    let odb = store.odb()?;
+    let mut out: Vec<FileDiff> = match (from, to) {
+        (Target::State(a), Target::State(b)) => odb
+            .diff_trees(a.tree, b.tree, scope)?
+            .into_iter()
+            .map(|c| FileDiff {
+                path: c.path,
+                before: c.before,
+                after: c.after,
+            })
+            .collect(),
+        (Target::State(s), Target::Worktree) => since(store, s.tree, scope)?,
+        (Target::Worktree, Target::State(s)) => since(store, s.tree, scope)?
+            .into_iter()
+            .map(|d| FileDiff {
+                path: d.path,
+                before: d.after,
+                after: d.before,
+            })
+            .collect(),
+        (Target::Worktree, Target::Worktree) => Vec::new(),
+    };
     let partial = |t: &Target| matches!(t, Target::State(s) if s.partial);
     out.retain(|d| !(d.before.is_none() && partial(from)) && !(d.after.is_none() && partial(to)));
     // A file missing from the working-tree side but present on disk is one
@@ -86,18 +65,39 @@ fn changed_files(
     Ok(out)
 }
 
-/// The bytes of `entry` on `side` (the working tree is read from disk).
-fn content(store: &Store, side: &Target, path: &str, entry: Option<Entry>) -> Result<Vec<u8>> {
-    let Some(entry) = entry else {
-        return Ok(Vec::new());
-    };
-    match side {
-        Target::Worktree => {
-            let abs = store.root.join(path);
-            let meta = fs::symlink_metadata(&abs)?;
-            Ok(scan::read_recorded(&abs, &meta)?)
+/// The files that differ between `tree` and the working tree: what the ledger
+/// changed since, and what changed since the ledger.
+fn since(store: &Store, tree: ObjectId, scope: &[String]) -> Result<Vec<FileDiff>> {
+    let scan = scan::scan(store, &Default::default(), ScanMode::default())?;
+    let mut changed: BTreeMap<String, (Option<Entry>, Option<Entry>)> = store
+        .odb()?
+        .diff_trees(tree, scan.base, scope)?
+        .into_iter()
+        .map(|c| (c.path, (c.before, c.after)))
+        .collect();
+    for c in scan.changes {
+        if in_scope(&c.path, scope) {
+            changed.entry(c.path).or_insert((c.before, None)).1 = c.after;
         }
-        Target::State(_) => odb::read_blob(store.repo()?, entry.oid),
+    }
+    Ok(changed
+        .into_iter()
+        .filter(|(_, (before, after))| before != after)
+        .map(|(path, (before, after))| FileDiff {
+            path,
+            before,
+            after,
+        })
+        .collect())
+}
+
+/// The bytes of `entry` on a side: in the ledger, or below `disk`, the root of
+/// the working tree.
+fn content(odb: &Odb, disk: Option<&Path>, path: &str, entry: Option<Entry>) -> Result<Vec<u8>> {
+    match (entry, disk) {
+        (None, _) => Ok(Vec::new()),
+        (Some(e), None) => odb.read_blob(e.oid),
+        (Some(e), Some(root)) => Ok(scan::read_recorded(&root.join(path), e.mode == MODE_LINK)?),
     }
 }
 
@@ -116,23 +116,66 @@ fn seq_of(store: &Store, t: &Target) -> Result<Option<i64>> {
     })
 }
 
-/// Who changed `path` in `from < seq <= to`, and in which events.
-fn authors(store: &Store, path: &str, from: i64, to: i64) -> Result<(Vec<String>, Vec<i64>)> {
-    let mut stmt = store.db.prepare_cached(&format!(
-        "SELECT {} FROM events WHERE seq IN (SELECT seq FROM event_paths WHERE path = ?1 AND seq > ?2 AND seq <= ?3) ORDER BY seq",
-        index::EVENT_COLUMNS
-    ))?;
-    let events: Vec<Event> = stmt
-        .query_map(rusqlite::params![path, from, to], index::event_from_row)?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut who: Vec<String> = Vec::new();
-    for e in &events {
-        let w = e.who();
-        if !who.contains(&w) {
-            who.push(w);
+/// Finds who changed a path in a range of events.
+struct Authors<'a> {
+    store: &'a Store,
+    from: i64,
+    to: i64,
+    /// Large events, with the paths they changed.
+    bulk: Vec<(i64, HashSet<String>)>,
+    who: HashMap<i64, String>,
+}
+
+impl<'a> Authors<'a> {
+    fn new(store: &'a Store, from: i64, to: i64, scope: &[String]) -> Result<Authors<'a>> {
+        let mut bulk = Vec::new();
+        for event in ledger::bulk_events(store, from, to)? {
+            let rows = ledger::paths_of(store, &event, scope)?;
+            bulk.push((event.seq, rows.into_iter().map(|r| r.path).collect()));
         }
+        Ok(Authors {
+            store,
+            from,
+            to,
+            bulk,
+            who: HashMap::new(),
+        })
     }
-    Ok((who, events.iter().map(|e| e.seq).collect()))
+
+    fn of(&mut self, path: &str) -> Result<(Vec<String>, Vec<i64>)> {
+        let db = &self.store.db;
+        let mut seqs: Vec<i64> = db
+            .prepare_cached(
+                "SELECT seq FROM event_paths WHERE path = ?1 AND seq > ?2 AND seq <= ?3",
+            )?
+            .query_map(rusqlite::params![path, self.from, self.to], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let bulk = self.bulk.iter().filter(|(_, paths)| paths.contains(path));
+        seqs.extend(bulk.map(|(seq, _)| seq));
+        seqs.sort_unstable();
+        let mut who: Vec<String> = Vec::new();
+        for &seq in &seqs {
+            if let hash_map::Entry::Vacant(slot) = self.who.entry(seq)
+                && let Some(event) = index::event(db, seq)?
+            {
+                slot.insert(event.who());
+            }
+            if let Some(name) = self.who.get(&seq)
+                && !who.contains(name)
+            {
+                who.push(name.clone());
+            }
+        }
+        Ok((who, seqs))
+    }
+}
+
+/// One file of a diff, compared.
+struct Compared {
+    add: i64,
+    del: i64,
+    binary: bool,
+    patch: Option<String>,
 }
 
 pub fn diff(
@@ -181,36 +224,78 @@ pub fn diff(
     let files = changed_files(&store, &from, &to, &scope)?;
     let seqs = (seq_of(&store, &from)?, seq_of(&store, &to)?);
 
+    if name_only && !out.json {
+        for d in &files {
+            let letter = match status_of(d) {
+                "added" => "A",
+                "deleted" => "D",
+                _ => "M",
+            };
+            println!("{letter} {}", d.path);
+        }
+        if files.is_empty() {
+            println!("No changes between {} and {}.", from.name(), to.name());
+        }
+        return Ok(());
+    }
+
+    let disk = |side: &Target| matches!(side, Target::Worktree).then_some(store.root.as_path());
+    let (old_root, new_root) = (disk(&from), disk(&to));
+    let handle = store.odb()?.handle();
+    let compare = |odb: &Odb, d: &FileDiff| -> Result<Compared> {
+        let old = content(odb, old_root, &d.path, d.before)?;
+        let new = content(odb, new_root, &d.path, d.after)?;
+        let binary = is_binary(&old) || is_binary(&new);
+        let (add, del) = text::line_counts(&old, &new).unwrap_or((0, 0));
+        let patch = (!stat && !name_only).then(|| {
+            if binary {
+                let (old, new) = (human_size(old.len()), human_size(new.len()));
+                format!("Binary file {}: {old} -> {new}\n", d.path)
+            } else {
+                text::unified(&old, &new, &d.path, &from_spec, &to_spec, context)
+            }
+        });
+        Ok(Compared {
+            add,
+            del,
+            binary,
+            patch,
+        })
+    };
+    let compared = threads::map_with(
+        &files,
+        16,
+        || Ok(handle.open()),
+        |odb, d| compare(odb, d),
+        |_| Ok(()),
+    )?;
+
     let mut rows = Vec::new();
     let mut budget = Budget::new(max_lines);
     let mut truncated = false;
     let (mut total_add, mut total_del) = (0, 0);
-    for d in &files {
-        let old = content(&store, &from, &d.path, d.before)?;
-        let new = content(&store, &to, &d.path, d.after)?;
-        let binary = is_binary(&old) || is_binary(&new);
-        let (add, del) = text::line_counts(&old, &new).unwrap_or((0, 0));
+    let mut authors = match seqs {
+        (Some(a), Some(b)) if a < b => Some(Authors::new(&store, a, b, &scope)?),
+        _ => None,
+    };
+    for (d, compared) in files.iter().zip(compared) {
+        let Compared {
+            add,
+            del,
+            binary,
+            patch,
+        } = compared?;
         total_add += add;
         total_del += del;
-        let (agents, events) = match seqs {
-            (Some(a), Some(b)) if a < b => authors(&store, &d.path, a, b)?,
-            _ => (Vec::new(), Vec::new()),
+        let (agents, events) = match &mut authors {
+            Some(authors) => authors.of(&d.path)?,
+            None => Default::default(),
         };
         let mut row = json!({
             "path": d.path, "status": status_of(d), "add": add, "del": del, "binary": binary,
             "agents": agents, "events": events,
         });
-        if !stat && !name_only {
-            let patch = if binary {
-                format!(
-                    "Binary file {}: {} -> {}\n",
-                    d.path,
-                    human_size(old.len()),
-                    human_size(new.len())
-                )
-            } else {
-                text::unified(&old, &new, &d.path, &from_spec, &to_spec, context)
-            };
+        if let Some(patch) = patch {
             if out.json {
                 let lines = patch.lines().count();
                 if budget.used + lines > budget.max {
@@ -250,16 +335,7 @@ pub fn diff(
         println!("No changes between {} and {}.", from.name(), to.name());
         return Ok(());
     }
-    if name_only {
-        for d in &files {
-            let letter = match status_of(d) {
-                "added" => "A",
-                "deleted" => "D",
-                _ => "M",
-            };
-            println!("{letter} {}", d.path);
-        }
-    } else if stat {
+    if stat {
         let width = files
             .iter()
             .map(|d| d.path.len())
@@ -350,8 +426,9 @@ pub fn log(out: &Out, args: LogArgs) -> Result<()> {
             params.push(format!("{prefix}/").into());
             params.push(format!("{prefix}0").into());
         }
+        // Large events have no rows; they are checked below.
         sql.push_str(&format!(
-            " AND seq IN (SELECT seq FROM event_paths WHERE {})",
+            " AND (bulk IS NOT NULL OR seq IN (SELECT seq FROM event_paths WHERE {}))",
             ors.join(" OR ")
         ));
     }
@@ -365,10 +442,16 @@ pub fn log(out: &Out, args: LogArgs) -> Result<()> {
             break;
         }
         let event = event?;
-        let files: Vec<PathRow> = index::event_paths(&store.db, event.seq)?
-            .into_iter()
-            .filter(|r| in_scope(&r.path, &scope))
-            .collect();
+        let in_full = out.json || args.stat || args.search.is_some() || !scope.is_empty();
+        if event.bulk.is_some() && !in_full {
+            shown += 1;
+            print_line(&event, &bulk_summary(&event));
+            continue;
+        }
+        let files = ledger::paths_of(&store, &event, &scope)?;
+        if files.is_empty() && !scope.is_empty() {
+            continue;
+        }
         if let Some(needle) = &args.search
             && !touches_string(&store, &files, needle)?
         {
@@ -385,22 +468,26 @@ pub fn log(out: &Out, args: LogArgs) -> Result<()> {
 
 /// True if the number of occurrences of `needle` changed in any of the files.
 fn touches_string(store: &Store, files: &[PathRow], needle: &str) -> Result<bool> {
-    let repo = store.repo()?;
-    let count = |oid: &Option<String>| -> Result<usize> {
-        match oid {
-            None => Ok(0),
-            Some(oid) => {
-                let data = odb::read_blob(repo, odb::parse_oid(oid)?)?;
-                Ok(String::from_utf8_lossy(&data).matches(needle).count())
-            }
-        }
+    let handle = store.odb()?.handle();
+    let count = |odb: &Odb, entry: Option<Entry>| -> Result<usize> {
+        let data = content(odb, None, "", entry)?;
+        Ok(String::from_utf8_lossy(&data).matches(needle).count())
     };
-    for f in files {
-        if count(&f.before_oid)? != count(&f.after_oid)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let touched = threads::map_with(
+        files,
+        64,
+        || Ok(handle.open()),
+        |odb, f| Ok(count(odb, f.before)? != count(odb, f.after)?),
+        |_| Ok(()),
+    )?;
+    let touched: Vec<bool> = touched.into_iter().collect::<Result<_>>()?;
+    Ok(touched.contains(&true))
+}
+
+/// The summary of an event too large to list.
+fn bulk_summary(e: &Event) -> String {
+    let first = e.bulk.as_deref().unwrap_or_default();
+    format!("{first} and {} more (+0 -0)", e.files.saturating_sub(1))
 }
 
 fn file_summary(files: &[PathRow]) -> String {
@@ -422,28 +509,12 @@ fn print_event(out: &Out, e: &Event, files: &[PathRow], stat: bool) {
         value["files"] = files
             .iter()
             .map(|f| json!({"path": f.path, "add": f.added, "del": f.removed,
-                "status": match (&f.before_oid, &f.after_oid) { (None, _) => "added", (_, None) => "deleted", _ => "modified" }}))
+                "status": match (&f.before, &f.after) { (None, _) => "added", (_, None) => "deleted", _ => "modified" }}))
             .collect();
         out.emit(value);
         return;
     }
-    let turn = e
-        .turn
-        .map(|t| format!("turn:{t}"))
-        .unwrap_or_else(|| "-".into());
-    println!(
-        "{}  {}  {:8}  {:14}  {:8}  {}{}",
-        format!("e:{}", e.seq).yellow(),
-        time_of(e.ts_ns),
-        turn,
-        e.who(),
-        e.cause,
-        file_summary(files),
-        e.note
-            .as_ref()
-            .map(|n| format!("  \"{}\"", n.lines().next().unwrap_or_default()))
-            .unwrap_or_default()
-    );
+    print_line(e, &file_summary(files));
     if stat {
         for f in files {
             println!(
@@ -456,6 +527,26 @@ fn print_event(out: &Out, e: &Event, files: &[PathRow], stat: bool) {
     }
 }
 
+fn print_line(e: &Event, files: &str) {
+    let turn = e
+        .turn
+        .map(|t| format!("turn:{t}"))
+        .unwrap_or_else(|| "-".into());
+    println!(
+        "{}  {}  {:8}  {:14}  {:8}  {}{}",
+        format!("e:{}", e.seq).yellow(),
+        time_of(e.ts_ns),
+        turn,
+        e.who(),
+        e.cause,
+        files,
+        e.note
+            .as_ref()
+            .map(|n| format!("  \"{}\"", n.lines().next().unwrap_or_default()))
+            .unwrap_or_default()
+    );
+}
+
 pub fn show(out: &Out, spec: &str, patch: bool, max_lines: usize) -> Result<()> {
     let store = Store::find()?;
     if let Some(n) = spec.strip_prefix("e:") {
@@ -464,22 +555,17 @@ pub fn show(out: &Out, spec: &str, patch: bool, max_lines: usize) -> Result<()> 
             .map_err(|_| AppError::Usage("expected e:N".into()))?;
         let event = index::event(&store.db, seq)?
             .ok_or_else(|| AppError::Usage(format!("No event e:{seq}")))?;
-        let files = index::event_paths(&store.db, seq)?;
+        let files = ledger::paths_of(&store, &event, &[])?;
         if out.json && !patch {
             print_event(out, &event, &files, true);
             return Ok(());
         }
         let mut patches = Vec::new();
         if patch {
-            let repo = store.repo()?;
-            let read = |oid: &Option<String>| -> Result<Vec<u8>> {
-                match oid {
-                    Some(o) => odb::read_blob(repo, odb::parse_oid(o)?),
-                    None => Ok(Vec::new()),
-                }
-            };
+            let odb = store.odb()?;
             for f in &files {
-                let (old, new) = (read(&f.before_oid)?, read(&f.after_oid)?);
+                let old = content(odb, None, &f.path, f.before)?;
+                let new = content(odb, None, &f.path, f.after)?;
                 patches.push(if is_binary(&old) || is_binary(&new) {
                     format!(
                         "Binary file {}: {} -> {}\n",
@@ -569,12 +655,14 @@ pub fn show(out: &Out, spec: &str, patch: bool, max_lines: usize) -> Result<()> 
             let abs = store.root.join(&rel);
             let meta = fs::symlink_metadata(&abs)
                 .map_err(|_| AppError::Usage(format!("{rel} does not exist now")))?;
-            scan::read_recorded(&abs, &meta)?
+            scan::read_recorded(&abs, meta.is_symlink())?
         }
         Target::State(s) => {
-            let entry = odb::entry_at(store.repo()?, s.tree, &rel)?
+            let odb = store.odb()?;
+            let entry = odb
+                .entry_at(s.tree, &rel)?
                 .ok_or_else(|| AppError::Usage(format!("{rel} does not exist at {r}")))?;
-            odb::read_blob(store.repo()?, entry.oid)?
+            odb.read_blob(entry.oid)?
         }
     };
     let binary = is_binary(&data);
@@ -615,17 +703,13 @@ fn attribute(
     history: &[PathRow],
     worktree: Option<&[u8]>,
 ) -> Result<(String, Vec<i64>)> {
-    let repo = store.repo()?;
-    let read = |oid: &Option<String>| -> Result<String> {
-        match oid {
-            Some(o) => Ok(
-                String::from_utf8_lossy(&odb::read_blob(repo, odb::parse_oid(o)?)?).into_owned(),
-            ),
-            None => Ok(String::new()),
-        }
+    let odb = store.odb()?;
+    let read = |entry: Option<Entry>| -> Result<String> {
+        let data = content(odb, None, "", entry)?;
+        Ok(String::from_utf8_lossy(&data).into_owned())
     };
     let mut text = match history.first() {
-        Some(first) => read(&first.before_oid)?,
+        Some(first) => read(first.before)?,
         None => String::new(),
     };
     let mut origin = vec![-1; text::count_lines(&text)];
@@ -642,7 +726,7 @@ fn attribute(
         *text = new;
     };
     for row in history {
-        let new = read(&row.after_oid)?;
+        let new = read(row.after)?;
         step(&mut text, &mut origin, new, row.seq);
     }
     if let Some(disk) = worktree {
@@ -658,10 +742,7 @@ pub fn blame(out: &Out, path: &Path, lines: Option<&str>) -> Result<()> {
     let store = Store::find()?;
     let rel = resolve_user_path(&store.root, path)?;
     let last = index::last_seq(&store.db)?;
-    let history: Vec<PathRow> = index::path_history(&store.db, &rel, 0, last)?
-        .into_iter()
-        .filter(|r| r.path == rel)
-        .collect();
+    let history = ledger::path_history(&store, &rel, 0, last)?;
     let disk = fs::read(store.root.join(&rel)).ok();
     if history.is_empty() && disk.is_none() {
         return Err(AppError::Usage(format!("{rel} has no recorded history")));
@@ -757,7 +838,7 @@ fn summarize(store: &Store, span: &index::Span, last: i64) -> Result<TurnSummary
         if e.actor == "agent" && !agents.contains(&e.who()) {
             agents.push(e.who());
         }
-        for f in index::event_paths(&store.db, e.seq)? {
+        for f in ledger::paths_of(store, e, &[])? {
             let entry = files.entry(f.path).or_default();
             entry.0 += f.added.unwrap_or(0);
             entry.1 += f.removed.unwrap_or(0);
@@ -883,13 +964,15 @@ pub fn recap_text(
         let events = index::events_between(&store.db, (last - 10).max(0), last)?;
         lines.push("No turns recorded (are the hooks installed?). Last events:".into());
         for e in events.iter().rev() {
-            let files = index::event_paths(&store.db, e.seq)?;
+            let files = match e.bulk {
+                Some(_) => bulk_summary(e),
+                None => file_summary(&ledger::paths_of(store, e, &[])?),
+            };
             lines.push(format!(
-                "  e:{} {} {} {}",
+                "  e:{} {} {} {files}",
                 e.seq,
                 clock_of(e.ts_ns),
                 e.who(),
-                file_summary(&files)
             ));
         }
     }
@@ -919,10 +1002,14 @@ pub fn overlaps(out: &Out, since: &str) -> Result<()> {
         .map(|e| (e.seq, e))
         .collect();
     let mut by_path: BTreeMap<String, Vec<PathRow>> = BTreeMap::new();
-    for row in index::path_history(&store.db, "", from, last)? {
-        by_path.entry(row.path.clone()).or_default().push(row);
+    let mut in_range: Vec<&Event> = events.values().collect();
+    in_range.sort_by_key(|e| e.seq);
+    for event in in_range {
+        for row in ledger::paths_of(&store, event, &[])? {
+            by_path.entry(row.path.clone()).or_default().push(row);
+        }
     }
-    let repo = store.repo()?;
+    let odb = store.odb()?;
     let mut found: BTreeMap<(String, i64, i64), usize> = BTreeMap::new();
     for (path, rows) in &by_path {
         let who: BTreeSet<String> = rows
@@ -933,21 +1020,16 @@ pub fn overlaps(out: &Out, since: &str) -> Result<()> {
         if who.len() < 2 {
             continue;
         }
-        let read = |oid: &Option<String>| -> Result<Option<String>> {
-            match oid {
-                Some(o) => {
-                    let data = odb::read_blob(repo, odb::parse_oid(o)?)?;
-                    Ok((!is_binary(&data)).then(|| String::from_utf8_lossy(&data).into_owned()))
-                }
-                None => Ok(Some(String::new())),
-            }
+        let read = |entry: Option<Entry>| -> Result<Option<String>> {
+            let data = content(odb, None, path, entry)?;
+            Ok((!is_binary(&data)).then(|| String::from_utf8_lossy(&data).into_owned()))
         };
-        let Some(mut text) = read(&rows[0].before_oid)? else {
+        let Some(mut text) = read(rows[0].before)? else {
             continue;
         };
         let mut origin: Vec<i64> = vec![-1; text::count_lines(&text)];
         for row in rows {
-            let Some(new) = read(&row.after_oid)? else {
+            let Some(new) = read(row.after)? else {
                 break;
             };
             let me = events.get(&row.seq).map(Event::who);

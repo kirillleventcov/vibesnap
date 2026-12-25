@@ -4,7 +4,7 @@
 //! covered the whole tree, so unless it is marked complete the label is partial:
 //! restoring it writes files but never deletes any.
 
-use super::odb::{self, Entry, LABELS_PREFIX, MODE_FILE, TreeEdit};
+use super::odb::{Entry, LABELS_PREFIX, MODE_FILE, TreeEdit, empty_tree};
 use super::{GitInfo, STORE_DIR, Store, add_to_git_exclude, create_layout, lock};
 use crate::error::Result;
 use crate::fsutil::tmp_path;
@@ -66,7 +66,7 @@ fn import(store: &Store) -> Result<usize> {
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let repo = store.repo()?;
+    let odb = store.odb()?;
     let mut imported = 0;
     for (id, track, timestamp, note, complete) in rows {
         let manifest = match fs::read_to_string(old.join("snapshots").join(format!("{id}.json"))) {
@@ -88,24 +88,24 @@ fn import(store: &Store) -> Result<usize> {
             let Ok(content) = fs::read(old.join("objects").join(&hash)) else {
                 continue;
             };
-            let oid = odb::write_blob(repo, &content)?;
-            edits.push(TreeEdit::Upsert(
+            let oid = odb.write_blob(&content)?;
+            edits.push(TreeEdit {
                 path,
-                Entry {
+                entry: Some(Entry {
                     oid,
                     mode: MODE_FILE,
-                },
-            ));
+                }),
+            });
         }
-        let tree = odb::edit_tree(repo, odb::empty_tree(), &edits)?;
+        let tree = odb.edit_tree(empty_tree(), edits)?;
         let partial = complete != Some(true);
         let message = format!(
             "import v1 checkpoint {id}: {}\n\nVibesnap-Import: v1\nVibesnap-Partial: {partial}\nVibesnap-Track: {}\n",
             note.unwrap_or_default().replace('\n', " "),
             track.unwrap_or_default()
         );
-        let commit = odb::write_commit(repo, tree, &[], &message, timestamp)?;
-        odb::force_ref(repo, &format!("{LABELS_PREFIX}v1-{id}"), commit)?;
+        let commit = odb.write_commit(tree, &[], &message, timestamp)?;
+        odb.force_ref(&format!("{LABELS_PREFIX}v1-{id}"), commit)?;
         imported += 1;
     }
     Ok(imported)

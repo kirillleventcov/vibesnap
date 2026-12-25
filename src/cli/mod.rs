@@ -180,6 +180,9 @@ pub enum Command {
     Doctor,
     /// Internal: handle an agent hook (JSON on stdin)
     Hook { agent: String },
+    /// Internal: pack the store and checkpoint its index, in the background
+    #[clap(hide = true)]
+    Maintain,
     /// Install the hooks and skill for an agent (claude)
     Install {
         agent: String,
@@ -202,14 +205,19 @@ pub fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // Agents run this on every tool call: do without the full parser.
+    let args: Vec<_> = std::env::args_os().skip(1).take(3).collect();
+    if let [hook, agent] = args.as_slice()
+        && hook == "hook"
+        && let Some(agent) = agent.to_str().filter(|a| !a.starts_with('-'))
+    {
+        std::process::exit(crate::hook::run(agent));
+    }
     let cli = Cli::parse();
     if cli.json || !std::io::stdout().is_terminal() {
         colored::control::set_override(false);
     }
     let out = Out::new(cli.json);
-    if let Command::Hook { agent } = &cli.command {
-        std::process::exit(crate::hook::run(agent));
-    }
     if let Err(e) = run(cli.command, &out) {
         if out.json {
             eprintln!(
@@ -301,7 +309,8 @@ fn run(command: Command, out: &Out) -> Result<()> {
         Command::Gc { keep } => admin::gc(out, keep),
         Command::Reindex => admin::reindex(out),
         Command::Doctor => admin::doctor(out),
-        Command::Hook { .. } => unreachable!(),
+        Command::Hook { agent } => std::process::exit(crate::hook::run(&agent)),
+        Command::Maintain => crate::store::maintain::run(&crate::store::Store::find()?),
         Command::Install {
             agent,
             project,

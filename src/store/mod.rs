@@ -4,12 +4,15 @@
 pub mod index;
 pub mod ledger;
 pub mod lock;
+pub mod maintain;
 pub mod odb;
+pub mod pack;
 pub mod v1;
 
 use crate::config::Config;
-use crate::error::{AppError, Result, git_err};
+use crate::error::{AppError, Result, git_err, msg};
 use crate::fsutil::tmp_path;
+use odb::Odb;
 use rusqlite::Connection;
 use std::cell::OnceCell;
 use std::fs;
@@ -90,7 +93,7 @@ pub struct Store {
     pub vibe: PathBuf,
     pub db: Connection,
     pub config: Config,
-    repo: OnceCell<gix::Repository>,
+    odb: OnceCell<Odb>,
     git: OnceCell<Option<GitInfo>>,
 }
 
@@ -127,7 +130,7 @@ impl Store {
             vibe,
             db,
             config: Config::load(),
-            repo: OnceCell::new(),
+            odb: OnceCell::new(),
             git: OnceCell::new(),
         })
     }
@@ -138,7 +141,13 @@ impl Store {
         let root = root.canonicalize()?;
         let vibe = root.join(STORE_DIR);
         if vibe.exists() {
-            return Store::open(&root);
+            return Store::open(&root).map_err(|e| match e {
+                AppError::NotInRepo => msg(format!(
+                    "{} is not a complete store; delete it and run `vs init` again",
+                    vibe.display()
+                )),
+                e => e,
+            });
         }
         let git = GitInfo::detect(&root);
         let tmp = tmp_path(&root, ".vibe-init-");
@@ -163,17 +172,18 @@ impl Store {
             &lock,
             &ledger::EventMeta::cause("baseline", "user"),
         )?;
+        ledger::note_boot(&store)?;
         drop(lock);
         Ok(store)
     }
 
     /// The object database, opened on first use.
-    pub fn repo(&self) -> Result<&gix::Repository> {
-        if let Some(repo) = self.repo.get() {
-            return Ok(repo);
+    pub fn odb(&self) -> Result<&Odb> {
+        if let Some(odb) = self.odb.get() {
+            return Ok(odb);
         }
-        let repo = gix::open_opts(&self.vibe, gix::open::Options::isolated()).map_err(git_err)?;
-        Ok(self.repo.get_or_init(|| repo))
+        let odb = Odb::open(&self.vibe)?;
+        Ok(self.odb.get_or_init(|| odb))
     }
 
     pub fn git(&self) -> Option<&GitInfo> {

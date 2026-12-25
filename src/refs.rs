@@ -76,7 +76,7 @@ pub fn state_at(store: &Store, seq: i64, name: String) -> Result<State> {
         ))
     })?;
     Ok(State {
-        tree: odb::parse_oid(&event.after_tree)?,
+        tree: event.after_tree,
         seq: Some(seq),
         partial: false,
         name,
@@ -138,11 +138,12 @@ pub fn resolve_state(store: &Store, spec: &str) -> Result<State> {
         let ts = parse_time(time)
             .ok_or_else(|| usage(spec, "expected t:HH:MM, t:-10m or t:YYYY-MM-DDTHH:MM"))?;
         let seq: Option<i64> = conn
-            .query_row("SELECT MAX(seq) FROM events WHERE ts_ns <= ?1", [ts], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .flatten();
+            .query_row(
+                "SELECT seq FROM events WHERE ts_ns <= ?1 ORDER BY seq DESC LIMIT 1",
+                [ts],
+                |r| r.get(0),
+            )
+            .optional()?;
         let seq = seq.ok_or_else(|| usage(spec, "that is before the first recorded event"))?;
         return state_at(store, seq, name);
     }
@@ -153,9 +154,9 @@ pub fn resolve_state(store: &Store, spec: &str) -> Result<State> {
         return Err(usage(spec, "lanes are not supported yet"));
     }
     if is_label_name(spec) {
-        let repo = store.repo()?;
-        if let Some(commit) = odb::read_ref(repo, &format!("{LABELS_PREFIX}{spec}"))? {
-            let info = odb::read_commit(repo, commit)?;
+        let odb = store.odb()?;
+        if let Some(commit) = odb.read_ref(&format!("{LABELS_PREFIX}{spec}"))? {
+            let info = odb.read_commit(commit)?;
             let trailers = odb::parse_trailers(&info.message);
             let seq = trailers.get("Vibesnap-Seq").and_then(|s| s.parse().ok());
             let partial = trailers
@@ -340,41 +341,28 @@ pub fn resolve_events(store: &Store, spec: &str) -> Result<Vec<Event>> {
     if let Some(agent) = spec.strip_prefix("agent:") {
         let Ok(span) = resolve_agent(store, agent) else {
             // No SubagentStart was seen (hooks installed mid-run): match by tag.
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {} FROM events WHERE agent_type = ?1 OR agent_id = ?1 ORDER BY seq",
-                index::EVENT_COLUMNS
-            ))?;
-            let rows = stmt.query_map([agent], index::event_from_row)?;
-            let events: Vec<Event> = rows.collect::<rusqlite::Result<_>>()?;
+            let events = index::events_where(conn, "agent_type = ?1 OR agent_id = ?1", [agent])?;
             if events.is_empty() {
                 return Err(usage(spec, "no events by a subagent with that type or id"));
             }
             return Ok(events);
         };
         let end = span.end_seq.unwrap_or(last);
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {} FROM events WHERE agent_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
-            index::EVENT_COLUMNS
-        ))?;
-        let rows = stmt.query_map(
+        return index::events_where(
+            conn,
+            "agent_id = ?1 AND seq > ?2 AND seq <= ?3",
             rusqlite::params![span.id, span.start_seq, end],
-            index::event_from_row,
-        )?;
-        return Ok(rows.collect::<rusqlite::Result<_>>()?);
+        );
     }
     if spec == "turn" || spec.starts_with("turn-") || spec.starts_with("turn:") {
         let span = resolve_turn(store, spec)?;
         // Also take events tagged with the turn that landed after it closed (a
         // hook queued while the store was busy).
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {} FROM events WHERE (seq > ?1 AND seq <= ?2) OR (?3 IS NOT NULL AND turn = ?3) ORDER BY seq",
-            index::EVENT_COLUMNS
-        ))?;
-        let rows = stmt.query_map(
+        return index::events_where(
+            conn,
+            "seq > ?1 AND (seq <= ?2 OR turn = ?3)",
             rusqlite::params![span.start_seq, span.end_seq.unwrap_or(last), span.number],
-            index::event_from_row,
-        )?;
-        return Ok(rows.collect::<rusqlite::Result<_>>()?);
+        );
     }
     let from = resolve_seq(store, spec)?;
     index::events_between(conn, from, last)

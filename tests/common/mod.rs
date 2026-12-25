@@ -37,6 +37,13 @@ impl Project {
         self
     }
 
+    /// Writes the user's `config.toml`.
+    pub fn configure(&self, config: &str) {
+        let dir = self.home.path().join("vibesnap");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), config).unwrap();
+    }
+
     pub fn root(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
     }

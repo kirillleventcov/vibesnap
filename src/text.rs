@@ -1,6 +1,7 @@
 //! Text helpers: binary detection, line counts, unified diffs.
 
-use similar::{ChangeTag, DiffOp, TextDiff};
+use similar::{DiffOp, DiffTag, TextDiff};
+use std::time::Duration;
 
 /// Git's heuristic: a NUL byte in the first 8 KB.
 pub fn is_binary(content: &[u8]) -> bool {
@@ -14,15 +15,19 @@ pub fn line_counts(old: &[u8], new: &[u8]) -> Option<(i64, i64)> {
     }
     let old = String::from_utf8_lossy(old);
     let new = String::from_utf8_lossy(new);
-    let diff = TextDiff::from_lines(old.as_ref(), new.as_ref());
+    if old.is_empty() || new.is_empty() {
+        return Some((count_lines(&new) as i64, count_lines(&old) as i64));
+    }
+    // Hooks count lines on every edit. Past the deadline the count may be too
+    // high, which only happens to huge rewrites.
+    let diff = TextDiff::configure()
+        .timeout(Duration::from_millis(250))
+        .diff_lines(old.as_ref(), new.as_ref());
     let (mut added, mut removed) = (0, 0);
     for op in diff.ops() {
-        for change in diff.iter_changes(op) {
-            match change.tag() {
-                ChangeTag::Insert => added += 1,
-                ChangeTag::Delete => removed += 1,
-                ChangeTag::Equal => {}
-            }
+        if op.tag() != DiffTag::Equal {
+            added += op.new_range().len() as i64;
+            removed += op.old_range().len() as i64;
         }
     }
     Some((added, removed))
@@ -94,12 +99,16 @@ pub fn line_ops(
         .collect()
 }
 
+/// Counts lines the way the diffs above split them: `\n`, `\r\n` and a lone `\r`
+/// each end one.
 pub fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
-        0
-    } else {
-        text.lines().count()
-    }
+    let bytes = text.as_bytes();
+    let ends = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, &b)| b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')))
+        .count();
+    ends + usize::from(!matches!(bytes.last(), None | Some(b'\n' | b'\r')))
 }
 
 /// Human-readable size.
@@ -110,5 +119,31 @@ pub fn human_size(bytes: usize) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_lines_like_the_diff() {
+        for text in [
+            "",
+            "a",
+            "a\n",
+            "a\nb",
+            "a\r\nb\r\n",
+            "a\rb\rc\n",
+            "\n\n",
+            "a\r",
+            "\r\r\n",
+        ] {
+            let tokens: usize = line_ops("", text).iter().map(|op| op.1.len()).sum();
+            assert_eq!(count_lines(text), tokens, "{text:?}");
+        }
+        assert_eq!(line_counts(b"", b"a\nb\n"), Some((2, 0)));
+        assert_eq!(line_counts(b"a\nb\nc\n", b"a\nX\nc\nd\n"), Some((2, 1)));
+        assert_eq!(line_counts(b"a\n", b"\0"), None);
     }
 }
